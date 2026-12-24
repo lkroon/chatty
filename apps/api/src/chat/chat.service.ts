@@ -92,9 +92,8 @@ function buildSystemPrompt(
 
 /**
  * Drives one POST /api/chat exchange, decoupled from Express so it can be
- * unit-tested without a real HTTP server. The controller owns writing
- * `emit`'s output onto the actual SSE response and tying `signal` to
- * `res.on('close')`.
+ * unit-tested without a real HTTP server. The controller owns SSE writes and
+ * explicit cancellation.
  */
 @Injectable()
 export class ChatService {

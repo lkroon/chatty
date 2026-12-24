@@ -5,6 +5,14 @@ export interface ChatRequest {
   conversationId?: string;
   model: string;
   content: string;
+  requestId?: string;
+}
+
+export interface ChatRunStatus {
+  requestId: string;
+  status: 'running' | 'done' | 'error' | 'cancelled';
+  conversationId: string | null;
+  message: string | null;
 }
 
 /**

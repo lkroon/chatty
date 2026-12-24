@@ -1,4 +1,4 @@
-import { Component, effect, inject, signal } from '@angular/core';
+import { Component, OnDestroy, effect, inject, signal } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 
 import { CHAT_API } from '../core/chat-api';
@@ -37,11 +37,21 @@ import { PendingRail } from './pending-rail';
   templateUrl: './chat-shell.html',
   styleUrl: './chat-shell.scss',
 })
-export class ChatShell {
+export class ChatShell implements OnDestroy {
   protected readonly store = inject(ChatStore);
   protected readonly sidebarOpen = signal(false);
+  private readonly visibilityListener = () => {
+    if (document.visibilityState === 'hidden') {
+      this.store.detachStreaming();
+    } else {
+      this.store.resumeStreaming();
+    }
+  };
+  private readonly focusListener = () => this.store.resumeStreaming();
 
   constructor() {
+    document.addEventListener('visibilitychange', this.visibilityListener);
+    window.addEventListener('focus', this.focusListener);
     // Arriving from Today's "Review": open that conversation, then scroll to
     // the card once its messages are on screen. Reading the snapshot rather
     // than subscribing is deliberate — this is a one-shot entry, and a live
@@ -50,7 +60,16 @@ export class ChatShell {
     const conversationId = params.get('conversation');
     const proposalId = params.get('proposal');
     if (conversationId) {
-      this.store.selectConversation(conversationId);
+      if (
+        this.store.activeConversationId() === conversationId &&
+        this.store.isStreaming()
+      ) {
+        this.store.resumeStreaming();
+      } else {
+        this.store.selectConversation(conversationId);
+      }
+    } else {
+      this.store.resumeStreaming();
     }
     if (proposalId) {
       // The messages arrive asynchronously; scroll on the first render that
@@ -69,5 +88,11 @@ export class ChatShell {
         stop.destroy();
       });
     }
+  }
+
+  ngOnDestroy(): void {
+    document.removeEventListener('visibilitychange', this.visibilityListener);
+    window.removeEventListener('focus', this.focusListener);
+    this.store.detachStreaming();
   }
 }

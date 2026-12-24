@@ -1,10 +1,11 @@
 import { TestBed } from '@angular/core/testing';
 import { provideZonelessChangeDetection } from '@angular/core';
-import { provideRouter } from '@angular/router';
+import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
 import { Subject, of, type Observable } from 'rxjs';
 import type {
   ChatEvent,
   ChatRequest,
+  ChatRunStatus,
   ConversationDetail,
   ConversationPage,
   Model,
@@ -37,6 +38,8 @@ class TestChatApi implements ChatApi {
    */
   readonly events$ = new Subject<ChatEvent>();
   lastRequest: ChatRequest | null = null;
+  runStatus: ChatRunStatus | null = null;
+  detailOverride: ConversationDetail | null = null;
 
   listModels(): Observable<Model[]> {
     return of([{ id: 'test-model', label: 'Test model', family: 'test' }]);
@@ -50,7 +53,7 @@ class TestChatApi implements ChatApi {
   }
 
   getConversation(): Observable<ConversationDetail> {
-    return of(structuredClone(this.seed));
+    return of(structuredClone(this.detailOverride ?? this.seed));
   }
 
   search(): Observable<SearchHit[]> {
@@ -66,6 +69,18 @@ class TestChatApi implements ChatApi {
     return this.events$.asObservable();
   }
 
+  getChatRun(requestId: string): Observable<ChatRunStatus | null> {
+    return of(this.runStatus ? { ...this.runStatus, requestId } : null);
+  }
+
+  cancelChatRun(): Observable<void> {
+    return of(undefined);
+  }
+
+  acknowledgeChatRun(): Observable<void> {
+    return of(undefined);
+  }
+
   confirmProposal(): Observable<ProposalCard> {
     return of(testProposalCard({ status: 'executed', confirmable: false }));
   }
@@ -79,6 +94,7 @@ describe('ChatShell', () => {
   let api: TestChatApi;
 
   beforeEach(() => {
+    sessionStorage.removeItem('chatty-active-chat-run');
     api = new TestChatApi();
     TestBed.configureTestingModule({
       imports: [ChatShell],
@@ -139,9 +155,71 @@ describe('ChatShell', () => {
     const afterTwoDeltas = streamed();
     expect(afterTwoDeltas.length).toBeGreaterThan(afterOneDelta.length);
 
+    api.detailOverride = {
+      id: 'test-conversation',
+      title: 'Test',
+      messages: [
+        {
+          id: 'm1',
+          role: 'assistant',
+          content: 'You said: "hello world" streamed',
+          createdAt: 'now',
+          finishReason: null,
+        },
+      ],
+    };
     api.events$.next({ type: 'done', finishReason: 'stop' });
     fixture.detectChanges();
     expect(el.textContent).toContain('You said: "hello world" streamed');
+  });
+
+  it('resumes a restored run for the same conversation query without cancelling it', () => {
+    sessionStorage.setItem(
+      'chatty-active-chat-run',
+      JSON.stringify({
+        requestId: '123e4567-e89b-42d3-a456-426614174000',
+        conversationId: 'seed-1',
+        cancelling: false,
+      }),
+    );
+    const cancel = spyOn(api, 'cancelChatRun').and.callThrough();
+    api.runStatus = {
+      requestId: '123e4567-e89b-42d3-a456-426614174000',
+      status: 'done',
+      conversationId: 'seed-1',
+      message: null,
+    };
+    TestBed.overrideProvider(ActivatedRoute, {
+      useValue: {
+        snapshot: { queryParamMap: convertToParamMap({ conversation: 'seed-1' }) },
+      },
+    });
+
+    const fixture = TestBed.createComponent(ChatShell);
+    fixture.detectChanges();
+
+    expect(cancel).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem('chatty-active-chat-run')).toBeNull();
+  });
+
+  it('detaches while hidden and resumes when visible without cancelling the run', () => {
+    const fixture = TestBed.createComponent(ChatShell);
+    fixture.detectChanges();
+    const store = fixture.debugElement.injector.get(ChatStore);
+    const detach = spyOn(store, 'detachStreaming');
+    const resume = spyOn(store, 'resumeStreaming');
+    const cancel = spyOn(store, 'cancelStreaming');
+    const visibility = spyOnProperty(document, 'visibilityState', 'get').and.returnValue('hidden');
+
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(cancel).not.toHaveBeenCalled();
+
+    visibility.and.returnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('focus'));
+    expect(resume).toHaveBeenCalledTimes(2);
+    expect(cancel).not.toHaveBeenCalled();
   });
 
   it('offers the way back to Today from the top bar', () => {

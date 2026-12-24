@@ -4,6 +4,7 @@ import { Observable, from } from 'rxjs';
 import type {
   ChatEvent,
   ChatRequest,
+  ChatRunStatus,
   ConversationDetail,
   ConversationPage,
   Model,
@@ -41,8 +42,14 @@ export class RealChatApi implements ChatApi {
     );
   }
 
-  getConversation(id: string): Observable<ConversationDetail> {
-    return from(this.getJson<ConversationDetail>(`/api/conversations/${encodeURIComponent(id)}`));
+  getConversation(id: string, runId?: string): Observable<ConversationDetail> {
+    const query = runId ? `?run=${encodeURIComponent(runId)}` : '';
+    return from(
+      this.getJson<ConversationDetail>(
+        `/api/conversations/${encodeURIComponent(id)}${query}`,
+        { cache: 'no-store' },
+      ),
+    );
   }
 
   search(q: string): Observable<SearchHit[]> {
@@ -129,6 +136,26 @@ export class RealChatApi implements ChatApi {
     });
   }
 
+  getChatRun(requestId: string): Observable<ChatRunStatus | null> {
+    return from(this.getRun(requestId));
+  }
+
+  cancelChatRun(requestId: string): Observable<void> {
+    return from(
+      this.request(`/api/chat/runs/${encodeURIComponent(requestId)}`, { method: 'DELETE' }).then(
+        () => undefined,
+      ),
+    );
+  }
+
+  acknowledgeChatRun(requestId: string): Observable<void> {
+    return from(
+      this.request(`/api/chat/runs/${encodeURIComponent(requestId)}/acknowledge`, {
+        method: 'POST',
+      }).then(() => undefined),
+    );
+  }
+
   confirmProposal(id: string): Observable<ProposalCard> {
     return from(this.postProposal(`/api/proposals/${encodeURIComponent(id)}/confirm`));
   }
@@ -179,9 +206,26 @@ export class RealChatApi implements ChatApi {
     return response;
   }
 
-  private async getJson<T>(path: string): Promise<T> {
-    const response = await this.request(path);
+  private async getJson<T>(path: string, init?: RequestInit): Promise<T> {
+    const response = await this.request(path, init);
     return (await response.json()) as T;
+  }
+
+  private async getRun(requestId: string): Promise<ChatRunStatus | null> {
+    const response = await fetch(
+      `/api/chat/runs/${encodeURIComponent(requestId)}/status`,
+      { method: 'POST', cache: 'no-store' },
+    );
+    if (this.redirectIfUnauthenticated(response)) {
+      throw new Error('authentication required');
+    }
+    if (response.status === 404) {
+      return null;
+    }
+    if (!response.ok) {
+      throw new Error(`chat run request failed (${response.status})`);
+    }
+    return (await response.json()) as ChatRunStatus;
   }
 }
 

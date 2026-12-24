@@ -27,6 +27,15 @@ class StubChatApi implements ChatApi {
   sendChat() {
     return of<ChatEvent>();
   }
+  getChatRun() {
+    return of(null);
+  }
+  cancelChatRun() {
+    return of(undefined);
+  }
+  acknowledgeChatRun() {
+    return of(undefined);
+  }
   confirmProposal() {
     return of(testProposalCard({ status: 'executed', confirmable: false }));
   }
