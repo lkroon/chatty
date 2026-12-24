@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm';
 import type { SearchHit } from '@contracts/search';
 import { DB, type Db } from '../db/tokens';
 import { EMBEDDER, type Embedder } from '../embeddings/embeddings.service';
+import { normalizeEmbeddingVector } from '../embeddings/embedding-vector';
 import { toVectorLiteral } from './vector-literal';
 
 const RESULT_LIMIT = 20;
@@ -73,10 +74,24 @@ export class SearchService {
       );
     }
 
-    const queryVector = await this.embedder.embedText(query);
-    if (queryVector.length !== this.embedder.dimensions) {
+    let providerVector: number[];
+    try {
+      providerVector = await this.embedder.embedText(query);
+    } catch {
       throw new ServiceUnavailableException(
-        'search is unavailable because the provider returned a query vector with unexpected dimensions; reindex embeddings after correcting the provider configuration',
+        'search is unavailable because the embedding provider request failed',
+      );
+    }
+
+    let queryVector: number[];
+    try {
+      queryVector = normalizeEmbeddingVector(
+        providerVector,
+        this.embedder.dimensions,
+      );
+    } catch {
+      throw new ServiceUnavailableException(
+        'search is unavailable because the provider returned an invalid query vector; reindex embeddings after correcting the provider configuration',
       );
     }
     const vectorLiteral = toVectorLiteral(queryVector);
@@ -93,15 +108,22 @@ export class SearchService {
       join messages m on m.id = me.message_id
       join conversations c on c.id = m.conversation_id
       where c.account_id = ${Number(accountId)}
+        and me.model = ${this.embedder.model}
+        and vector_dims(me.embedding) = ${this.embedder.dimensions}
+        and abs((me.embedding <=> me.embedding)) < 'Infinity'::float8
       order by
         case
           when strpos(lower(m.content), lower(${query})) > 0 then 0
           else 1
         end,
         me.embedding <=> ${vectorLiteral}::vector
-      limit ${RESULT_LIMIT}`);
+      limit ${RESULT_LIMIT}`).catch(() => {
+      throw new ServiceUnavailableException(
+        'search is unavailable because embedding vectors could not be ranked; reindex embeddings',
+      );
+    });
 
-    return result.rows.map((row) => ({
+    const hits = result.rows.map((row) => ({
       conversationId: row.conversation_id,
       conversationTitle: row.conversation_title ?? '',
       messageId: row.message_id,
@@ -110,5 +132,11 @@ export class SearchService {
       score: Number(row.score),
       createdAt: new Date(row.created_at).toISOString(),
     }));
+    if (hits.some((hit) => !Number.isFinite(hit.score))) {
+      throw new ServiceUnavailableException(
+        'search is unavailable because stored embedding scores are invalid; reindex embeddings',
+      );
+    }
+    return hits;
   }
 }

@@ -55,7 +55,7 @@ export type OpenrouterStreamChunk =
       cost: number | null;
     };
 
-/** Thrown by OpenrouterClient for any non-2xx response from the upstream. */
+/** Thrown by OpenrouterClient for upstream HTTP and streaming errors. */
 export class OpenrouterUpstreamError extends Error {
   constructor(
     public readonly status: number,

@@ -78,9 +78,37 @@ function postAndCollectChunks(
 describe('POST /chat (real HTTP end to end, fake upstream)', () => {
   it('delivers meta/delta/done as separate progressively-arriving SSE frames in our own event:/data: wire format', async () => {
     const fake = await startFakeUpstream(async (req, res) => {
+      if (req.url === '/key') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: { label: 'test-key', usage: 0, limit: null },
+          }),
+        );
+        return;
+      }
       if (req.url === '/models') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ data: [{ id: 'glm-5.3' }] }));
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: 'glm-5.3',
+                canonical_slug: 'glm-5.3',
+                name: 'glm-5.3',
+                architecture: {
+                  modality: 'text->text',
+                  input_modalities: ['text'],
+                  output_modalities: ['text'],
+                  tokenizer: 'Other',
+                  instruct_type: null,
+                },
+                supported_parameters: ['tools', 'tool_choice'],
+                endpoints: ['/api/v1/chat/completions'],
+              },
+            ],
+          }),
+        );
         return;
       }
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });

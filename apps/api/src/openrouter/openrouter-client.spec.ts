@@ -181,6 +181,101 @@ describe('OpenrouterClient (against a real fake-upstream HTTP server)', () => {
     }
   });
 
+  it('throws on a top-level error frame after partial text, releases the reader, and never yields done', async () => {
+    const fake = await startFakeUpstream((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'partial' } }] })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ error: { code: 503, message: 'provider failed' } })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+    const originalFetch = global.fetch.bind(global);
+    let releaseLock: jest.SpyInstance | undefined;
+    const fetchSpy = jest.spyOn(global, 'fetch').mockImplementation(
+      async (input, init) => {
+        const response = await originalFetch(input, init);
+        const body = response.body!;
+        const getReader = body.getReader.bind(body);
+        body.getReader = () => {
+          const reader = getReader();
+          releaseLock = jest.spyOn(reader, 'releaseLock');
+          return reader;
+        };
+        return response;
+      },
+    );
+
+    try {
+      const client = new OpenrouterClient(fake.baseUrl, 'test-key');
+      const chunks: unknown[] = [];
+      let caught: unknown;
+      try {
+        for await (const chunk of client.streamChatCompletion({
+          model: 'glm-5.3',
+          messages: [{ role: 'user', content: 'hi' }],
+        })) {
+          chunks.push(chunk);
+        }
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(chunks).toEqual([{ type: 'delta', text: 'partial' }]);
+      expect(caught).toBeInstanceOf(OpenrouterUpstreamError);
+      expect((caught as OpenrouterUpstreamError).status).toBe(503);
+      expect((caught as OpenrouterUpstreamError).body).toContain(
+        'provider failed',
+      );
+      expect(releaseLock).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+      await fake.close();
+    }
+  });
+
+  it('throws on finish_reason error instead of yielding a successful done chunk', async () => {
+    const fake = await startFakeUpstream((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'partial' } }] })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'error' }] })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+
+    try {
+      const client = new OpenrouterClient(fake.baseUrl, 'test-key');
+      const chunks: unknown[] = [];
+      let caught: unknown;
+      try {
+        for await (const chunk of client.streamChatCompletion({
+          model: 'glm-5.3',
+          messages: [{ role: 'user', content: 'hi' }],
+        })) {
+          chunks.push(chunk);
+        }
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(chunks).toEqual([{ type: 'delta', text: 'partial' }]);
+      expect(caught).toBeInstanceOf(OpenrouterUpstreamError);
+      expect((caught as OpenrouterUpstreamError).status).toBe(502);
+      expect((caught as OpenrouterUpstreamError).body).toContain(
+        'finish_reason',
+      );
+    } finally {
+      await fake.close();
+    }
+  });
+
   it('sends the Authorization header and the request body the upstream documents', async () => {
     let capturedAuth: string | undefined;
     let capturedBody = '';

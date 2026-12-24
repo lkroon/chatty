@@ -216,6 +216,25 @@ export class OpenrouterClient {
     }
   }
 
+  private static streamError(
+    data: string,
+    error?: unknown,
+  ): OpenrouterUpstreamError {
+    const code =
+      typeof error === 'object' && error !== null
+        ? (error as { code?: unknown }).code
+        : undefined;
+    const status =
+      typeof code === 'number' && code >= 400 && code <= 599 ? code : 502;
+    return new OpenrouterUpstreamError(
+      status,
+      'OpenRouter upstream stream returned an error',
+      data.length > MAX_ERROR_BODY_CHARS
+        ? `${data.slice(0, MAX_ERROR_BODY_CHARS)}…`
+        : data,
+    );
+  }
+
   private static parseCost(raw: string): number | null {
     const value = Number(raw);
     return Number.isFinite(value) ? value : null;
@@ -255,8 +274,12 @@ export class OpenrouterClient {
     const body = parsed as {
       choices?: unknown[];
       cost?: unknown;
+      error?: unknown;
       usage?: { cost?: unknown };
     };
+    if (body.error !== undefined && body.error !== null) {
+      throw OpenrouterClient.streamError(data, body.error);
+    }
     const result: ParsedFrame = { literalDone: false, reasoning: false };
     if (typeof body.cost === 'string' || typeof body.cost === 'number') {
       result.cost = String(body.cost);
@@ -282,6 +305,9 @@ export class OpenrouterClient {
       | undefined;
     if (!choice) {
       return result;
+    }
+    if (choice.finish_reason === 'error') {
+      throw OpenrouterClient.streamError(data);
     }
     if (choice.finish_reason) {
       result.finishReason = choice.finish_reason;

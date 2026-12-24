@@ -11,13 +11,18 @@ import {
   type Embedder,
 } from '../embeddings/embeddings.service';
 import { toVectorLiteral } from '../search/vector-literal';
+import {
+  EmbeddingVectorValidationError,
+  normalizeEmbeddingVector,
+  validateEmbeddingVector,
+} from '../embeddings/embedding-vector';
 
 const BATCH_SIZE = 64;
 const MAX_INPUT_CHARS = 4000;
 const MAX_BATCH_CHARS = 100_000;
-const DEFAULT_MAX_MESSAGES = 100_000;
-const DEFAULT_MAX_REQUESTS = 10_000;
-const DEFAULT_REQUEST_INTERVAL_MS = 200;
+const DEFAULT_MAX_MESSAGES = 64;
+const DEFAULT_MAX_REQUESTS = 1;
+const DEFAULT_REQUEST_INTERVAL_MS = 1000;
 const MAX_ATTEMPTS = 4;
 const RETRY_BASE_DELAY_MS = 100;
 const MAX_RETRY_DELAY_MS = 30_000;
@@ -72,7 +77,12 @@ export class BackfillEmbeddingClient extends EmbeddingClient {
     ) {
       throw new Error('embedding provider returned a mismatched response');
     }
-    return data.map((entry) => (entry as { embedding: number[] }).embedding);
+    return data.map((entry) =>
+      validateEmbeddingVector(
+        (entry as { embedding: unknown }).embedding,
+        request.dimensions,
+      ),
+    );
   }
 }
 
@@ -111,6 +121,7 @@ interface PreflightRow {
   pending_messages: number;
   unexpected_models: number;
   unexpected_dimensions: number;
+  unexpected_vectors: number;
   embedding_type: string | null;
 }
 
@@ -251,10 +262,11 @@ function providerStatus(error: unknown): number | undefined {
 
 function isProviderContractError(error: unknown): error is Error {
   return (
-    error instanceof Error &&
-    (error.message === 'embedding provider returned invalid JSON' ||
-      error.message === 'embedding provider returned a mismatched response' ||
-      error.message === 'embedding provider returned no vector')
+    error instanceof EmbeddingVectorValidationError ||
+    (error instanceof Error &&
+      (error.message === 'embedding provider returned invalid JSON' ||
+        error.message === 'embedding provider returned a mismatched response' ||
+        error.message === 'embedding provider returned no vector'))
   );
 }
 
@@ -300,6 +312,12 @@ async function preflight(
       (select count(*)::int
          from message_embeddings
         where vector_dims(embedding) <> ${embeddings.dimensions}) as unexpected_dimensions,
+      (select count(*)::int
+         from message_embeddings
+        where not coalesce(
+          abs((embedding <=> embedding)) < 'Infinity'::float8,
+          false
+        )) as unexpected_vectors,
       (select format_type(a.atttypid, a.atttypmod)
          from pg_attribute a
          join pg_class c on c.oid = a.attrelid
@@ -317,6 +335,13 @@ async function preflight(
   return row;
 }
 
+async function reconcileInterruptedRun(db: NodePgDatabase): Promise<void> {
+  await db.execute(sql`
+    update embedding_backfill_state
+       set status = 'failed', updated_at = now()
+     where id = 1 and status = 'running'`);
+}
+
 async function setStatus(
   db: NodePgDatabase,
   status: 'running' | 'failed',
@@ -331,13 +356,29 @@ async function setCompletedStatus(
   db: NodePgDatabase,
   embeddings: BackfillEmbedder,
 ): Promise<void> {
-  await db.execute(sql`
+  const result = await db.execute<{ id: number }>(sql`
     update embedding_backfill_state
        set status = 'completed',
            model = ${embeddings.model},
            dimensions = ${embeddings.dimensions},
            updated_at = now()
-     where id = 1`);
+     where id = 1
+       and not exists (
+         select 1
+           from message_embeddings me
+          where me.model <> ${embeddings.model}
+             or vector_dims(me.embedding) <> ${embeddings.dimensions}
+             or not coalesce(
+               abs((me.embedding <=> me.embedding)) < 'Infinity'::float8,
+               false
+             )
+       )
+    returning id`);
+  if (!result.rows[0]) {
+    throw new BackfillFailure(
+      'unexpected embedding model, dimensions, or unrankable vectors before completion',
+    );
+  }
 }
 
 async function hasPendingMessages(db: NodePgDatabase): Promise<boolean> {
@@ -389,21 +430,17 @@ function validateVectors(
   vectors: number[][],
   batch: MessageRow[],
   dimensions: number,
-): void {
-  if (
-    !Array.isArray(vectors) ||
-    vectors.length !== batch.length ||
-    vectors.some(
-      (vector) =>
-        !Array.isArray(vector) ||
-        vector.length !== dimensions ||
-        vector.some(
-          (value) => typeof value !== 'number' || !Number.isFinite(value),
-        ),
-    )
-  ) {
+): number[][] {
+  if (!Array.isArray(vectors) || vectors.length !== batch.length) {
     throw new BackfillFailure('embedding provider returned malformed vectors');
   }
+  return vectors.map((vector) => {
+    try {
+      return normalizeEmbeddingVector(vector, dimensions);
+    } catch {
+      throw new BackfillFailure('embedding provider returned malformed vectors');
+    }
+  });
 }
 
 async function insertBatch(
@@ -516,6 +553,7 @@ export async function backfillEmbeddings(
       throw new BackfillFailure('embedding backfill is already running');
     }
     lockAcquired = true;
+    await reconcileInterruptedRun(db);
 
     if (
       !embeddings.enabled ||
@@ -552,6 +590,11 @@ export async function backfillEmbeddings(
     ) {
       throw new BackfillFailure(
         'unexpected embedding model or dimensions in message_embeddings',
+      );
+    }
+    if (counts.unexpected_vectors > 0) {
+      throw new BackfillFailure(
+        'unexpected unrankable embedding vectors in message_embeddings',
       );
     }
 
@@ -594,11 +637,15 @@ export async function backfillEmbeddings(
           result,
           pacing,
         );
-        validateVectors(vectors, batch, embeddings.dimensions);
+        const validVectors = validateVectors(
+          vectors,
+          batch,
+          embeddings.dimensions,
+        );
         const inserted = await insertBatch(
           db,
           batch,
-          vectors,
+          validVectors,
           embeddings.model,
         );
         result.inserted += inserted;

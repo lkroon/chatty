@@ -83,7 +83,14 @@ this release. Do not reuse the OpenCode key value; provider credentials are not
 interchangeable. The new Deployment requires that exact key, and the API also
 refuses to start without it or without an available model. Keep
 `OPENCODE_API_KEY` with its original value only temporarily if you are following
-the full-stack rollback procedure.
+the full-stack rollback procedure. During this window it is an explicit
+exception to the exact-key list: include it in the restricted env file for
+manual applies/rotations, while bootstrap script reruns carry the existing
+cluster value forward without printing it. After the rollback window, remove it
+from the env file and follow
+[`deployment.md` → Remove the temporary OpenCode rollback key](deployment.md#remove-the-temporary-opencode-rollback-key)
+for the explicit patch + current-only apply; omitting it from the env file alone
+does not remove the live cluster key.
 
 **The Brave key is required, not optional.** The chart ships
 `app.webSearchEnabled: true` with `app.searchProvider: brave`, and that

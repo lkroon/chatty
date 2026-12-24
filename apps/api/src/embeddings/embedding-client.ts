@@ -1,3 +1,5 @@
+import { validateEmbeddingVector } from './embedding-vector';
+
 /**
  * Thin transport for an OpenAI-compatible `/embeddings` endpoint (Feature B).
  * Deliberately knows nothing about env vars or the app: the caller passes
@@ -83,6 +85,11 @@ export class EmbeddingClient {
       // far worse than a failed batch.
       throw new Error('embedding provider returned a mismatched response');
     }
-    return data.map((entry) => (entry as { embedding: number[] }).embedding);
+    return data.map((entry) =>
+      validateEmbeddingVector(
+        (entry as { embedding: unknown }).embedding,
+        request.dimensions,
+      ),
+    );
   }
 }

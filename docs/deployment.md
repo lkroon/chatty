@@ -23,7 +23,8 @@ kubectl -n chatty create secret generic chatty-auth --from-env-file=.env
 
 The `.env` file for this command must contain **exactly** these five keys —
 six when `app.searchProvider=brave` (the chart's default; see
-[Web search (Wave 1.5)](#web-search-wave-15) below) — and nothing else:
+[Web search (Wave 1.5)](#web-search-wave-15) below) — and nothing else, except
+for the temporary OpenCode migration exception below:
 
 ```
 OPENROUTER_API_KEY=...
@@ -40,7 +41,9 @@ reuse the OpenCode key value. The Deployment references the new key as
 non-optional and the API refuses to initialize without it or without at least
 one available model. If rollback must remain available during the transition,
 retain both keys with their own values and follow the full-stack rollback
-procedure below.
+procedure below. During this temporary window, `OPENCODE_API_KEY` is an explicit
+exception to the exact-key rule; see provider migration below for rollback and
+Secret-refresh for safe script reruns, manual rotation, and later removal.
 
 **Do not point this command at the repo-root dev `.env`.** That file (copied
 from `.env.example`) carries several more variables — `APP_ORIGIN`,
@@ -54,8 +57,9 @@ time), not via this Secret. `DATABASE_URL` in particular is never part of
 Secret instead.
 
 Keep a separate, minimal `.env` (e.g. `.env.secret`, untracked, never
-committed) with just the keys above for this command, distinct from the
-dev `.env` you use for `npm run dev`.
+committed) with just the keys above, plus `OPENCODE_API_KEY` only during the
+migration window, for this command, distinct from the dev `.env` you use for
+`npm run dev`.
 
 ### Web search (Wave 1.5)
 
@@ -435,6 +439,12 @@ rotated `OPENROUTER_API_KEY`, a new `SESSION_SECRET`), re-create the Secret and
 restart the Deployment to pick it up — the app reads env vars at process
 start, it does not watch the Secret for changes.
 
+During the OpenCode migration window, include `OPENCODE_API_KEY` with its
+original value in the restricted env file for manual applies; otherwise a
+current-only apply can delete it from last-applied configuration. Bootstrap
+script reruns carry the existing value forward without printing it (an explicit
+env value takes precedence).
+
 ```sh
 kubectl -n chatty create secret generic chatty-auth \
   --from-env-file=.env --dry-run=client -o yaml | kubectl apply -f -
@@ -442,8 +452,34 @@ kubectl -n chatty rollout restart deployment/chatty
 ```
 
 (`.env` here is the minimal five-key file described in
-[Secret creation runbook](#secret-creation-runbook) above, not the dev
-`.env`.)
+[Secret creation runbook](#secret-creation-runbook) above, plus temporary
+`OPENCODE_API_KEY` during migration, not the dev `.env`.)
+
+### Remove the temporary OpenCode rollback key
+
+After the rollback window closes, remove `OPENCODE_API_KEY` from the restricted
+env file first; omitting it there alone does not remove the live cluster key.
+Then run:
+
+```sh
+kubectl -n chatty patch secret chatty-auth --type=merge \
+  -p '{"data":{"OPENCODE_API_KEY":null}}'
+kubectl -n chatty create secret generic chatty-auth \
+  --from-env-file=.env --dry-run=client -o yaml | kubectl -n chatty apply -f -
+kubectl -n chatty rollout restart deployment/chatty
+```
+
+The patch removes the live key even when it is absent from last-applied
+configuration; the apply clears the old last-applied entry. Verify key names
+only, never Secret data:
+
+```sh
+kubectl -n chatty get secret chatty-auth \
+  -o go-template='{{range $key, $value := .data}}{{$key}}{{"\n"}}{{end}}'
+```
+
+`OPENCODE_API_KEY` must not appear. Once absent, subsequent script reruns omit
+it unless it is explicitly supplied again.
 
 ### Argo CD self-heal and manual changes
 

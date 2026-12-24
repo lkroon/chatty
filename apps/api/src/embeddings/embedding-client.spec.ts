@@ -46,7 +46,7 @@ describe('EmbeddingClient (against a real fake-upstream HTTP server)', () => {
       const vectors = await client.embed({
         model: 'gemini-embedding-001',
         input: ['one', 'two'],
-        dimensions: 1536,
+        dimensions: 2,
       });
 
       expect(vectors).toEqual([
@@ -57,7 +57,7 @@ describe('EmbeddingClient (against a real fake-upstream HTTP server)', () => {
       expect(JSON.parse(capturedBody)).toEqual({
         model: 'gemini-embedding-001',
         input: ['one', 'two'],
-        dimensions: 1536,
+        dimensions: 2,
       });
     } finally {
       await fake.close();
@@ -145,6 +145,31 @@ describe('EmbeddingClient (against a real fake-upstream HTTP server)', () => {
       }
     },
   );
+
+  const invalidVectors: Array<[string, unknown]> = [
+    ['zero vector', [0, 0]],
+    ['float32 underflow', [1e-50, 0]],
+    ['float32 overflow', [1e100, 0]],
+    ['wrong dimensions', [0.1]],
+    ['null element', [0.1, null]],
+    ['string element', [0.1, 'bad']],
+  ];
+
+  it.each(invalidVectors)('rejects %s', async (_label, vector) => {
+    const fake = await startFakeUpstream((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ embedding: vector }] }));
+    });
+
+    try {
+      const client = new EmbeddingClient(fake.baseUrl, 'k');
+      await expect(
+        client.embed({ model: 'm', input: ['hi'], dimensions: 2 }),
+      ).rejects.toThrow('embedding provider returned malformed vectors');
+    } finally {
+      await fake.close();
+    }
+  });
 
   it('rejects invalid JSON with our own sentence, not a JSON.parse stack', async () => {
     const fake = await startFakeUpstream((_req, res) => {

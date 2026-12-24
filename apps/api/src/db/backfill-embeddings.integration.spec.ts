@@ -43,6 +43,14 @@ function makeEmbedder(
   };
 }
 
+function vectorWithValues(values: number[]): number[] {
+  const vector = new Array<number>(EMBEDDING_DIMENSIONS).fill(0);
+  values.forEach((value, index) => {
+    vector[index] = value;
+  });
+  return vector;
+}
+
 async function expectBackfillError(
   promise: Promise<unknown>,
 ): Promise<BackfillError> {
@@ -97,6 +105,8 @@ describeIfDocker('backfillEmbeddings (integration)', () => {
     for (const name of TEST_ENV) {
       delete process.env[name];
     }
+    process.env.EMBEDDING_BACKFILL_MAX_MESSAGES = '100000';
+    process.env.EMBEDDING_BACKFILL_MAX_REQUESTS = '10000';
     process.env.EMBEDDING_BACKFILL_REQUEST_INTERVAL_MS = '0';
     await pool.query(
       'TRUNCATE message_embeddings, messages, conversations, accounts, embedding_backfill_state RESTART IDENTITY CASCADE',
@@ -148,6 +158,18 @@ describeIfDocker('backfillEmbeddings (integration)', () => {
       `INSERT INTO message_embeddings (message_id, embedding, model)
        VALUES ($1, $2::vector, $3)`,
       [messageId, `[${oneHot(0).join(',')}]`, model],
+    );
+  }
+
+  async function seedVector(
+    messageId: string,
+    vector: number[],
+    model: string = MODEL,
+  ): Promise<void> {
+    await pool.query(
+      `INSERT INTO message_embeddings (message_id, embedding, model)
+       VALUES ($1, $2::vector, $3)`,
+      [messageId, `[${vector.join(',')}]`, model],
     );
   }
 
@@ -286,6 +308,56 @@ describeIfDocker('backfillEmbeddings (integration)', () => {
     expect(await embeddingCount()).toBe(65);
   });
 
+  it('reconciles orphaned running state only after acquiring the advisory lock', async () => {
+    await pool.query(
+      `CREATE TABLE backfill_status_transition_test (
+         id bigserial PRIMARY KEY,
+         new_status text NOT NULL
+       )`,
+    );
+    await pool.query(
+      `CREATE FUNCTION record_backfill_status_transition_test()
+       RETURNS trigger AS $$
+       BEGIN
+         INSERT INTO backfill_status_transition_test (new_status)
+         VALUES (new.status);
+         RETURN new;
+       END;
+       $$ LANGUAGE plpgsql`,
+    );
+    await pool.query(
+      `CREATE TRIGGER backfill_status_transition_test_trigger
+       AFTER UPDATE ON embedding_backfill_state
+       FOR EACH ROW EXECUTE FUNCTION record_backfill_status_transition_test()`,
+    );
+    await pool.query(
+      `UPDATE embedding_backfill_state SET status = 'running' WHERE id = 1`,
+    );
+    await pool.query('TRUNCATE backfill_status_transition_test');
+
+    try {
+      const result = await backfillEmbeddings(
+        pg.url,
+        makeEmbedder(async (texts) => texts.map(() => oneHot(0))),
+      );
+      expect(result.completed).toBe(true);
+      const transitions = await pool.query<{ new_status: string }>(
+        'SELECT new_status FROM backfill_status_transition_test ORDER BY id',
+      );
+      expect(transitions.rows.map((row) => row.new_status)).toEqual([
+        'failed',
+        'running',
+        'completed',
+      ]);
+    } finally {
+      await pool.query(
+        'DROP TRIGGER backfill_status_transition_test_trigger ON embedding_backfill_state',
+      );
+      await pool.query('DROP FUNCTION record_backfill_status_transition_test()');
+      await pool.query('DROP TABLE backfill_status_transition_test');
+    }
+  });
+
   it('limits batch characters, truncates inputs, and paces requests', async () => {
     process.env.EMBEDDING_BACKFILL_REQUEST_INTERVAL_MS = '30';
     for (let index = 0; index < 26; index += 1) {
@@ -339,6 +411,38 @@ describeIfDocker('backfillEmbeddings (integration)', () => {
       [lateId],
     );
     expect(late.rows).toHaveLength(1);
+  });
+
+  it('revalidates metadata when an old-configuration writer commits during the run', async () => {
+    await seedMessage('current', 10);
+    const old = await seedMessage('old', 20);
+    const embeddings = makeEmbedder(async (texts) => {
+      await seedEmbedding(old.id, 'old-model');
+      return texts.map(() => oneHot(0));
+    });
+
+    const error = await expectBackfillError(
+      backfillEmbeddings(pg.url, embeddings),
+    );
+    expect(error.message).toMatch(/before completion/);
+    expect(error.result).toEqual({
+      completed: false,
+      inserted: 1,
+      skipped: 1,
+      failed: 0,
+      requests: 1,
+    });
+    expect(await embeddingCount()).toBe(2);
+    const state = await pool.query<{
+      status: string;
+      model: string | null;
+      dimensions: number | null;
+    }>(
+      'SELECT status, model, dimensions FROM embedding_backfill_state WHERE id = 1',
+    );
+    expect(state.rows).toEqual([
+      { status: 'failed', model: null, dimensions: null },
+    ]);
   });
 
   it('retries 429, 5xx, and timeouts with bounded attempts', async () => {
@@ -537,13 +641,37 @@ describeIfDocker('backfillEmbeddings (integration)', () => {
     },
   );
 
+  const extremeVectors: Array<[string, number[]]> = [
+    ['large', vectorWithValues([3.4e38, 3.4e38])],
+    ['small', vectorWithValues([1e-30])],
+  ];
+
   const malformedVectors: Array<[string, () => number[][]]> = [
     ['wrong dimensions', () => [oneHot(0, EMBEDDING_DIMENSIONS - 1)]],
+    ['zero norm', () => [new Array<number>(EMBEDDING_DIMENSIONS).fill(0)]],
+    ['float32 underflow', () => [vectorWithValues([1e-50])]],
+    ['float32 overflow', () => [vectorWithValues([1e100])]],
     [
-      'non-finite values',
+      'NaN',
       () => {
         const vector = oneHot(0);
         vector[0] = Number.NaN;
+        return [vector];
+      },
+    ],
+    [
+      'Infinity',
+      () => {
+        const vector = oneHot(0);
+        vector[0] = Number.POSITIVE_INFINITY;
+        return [vector];
+      },
+    ],
+    [
+      'a malformed element',
+      () => {
+        const vector = oneHot(0);
+        vector[0] = 'bad' as unknown as number;
         return [vector];
       },
     ],
@@ -551,8 +679,10 @@ describeIfDocker('backfillEmbeddings (integration)', () => {
   ];
 
   it.each(malformedVectors)(
-    'rejects malformed vectors with %s without retrying',
+    'rejects malformed vectors with %s without retrying or replacing existing rows',
     async (_label, vectors) => {
+      const existing = await seedMessage('existing');
+      await seedEmbedding(existing.id);
       await seedMessage('malformed');
       const embedTexts = jest.fn(async () => vectors());
       const error = await expectBackfillError(
@@ -561,11 +691,113 @@ describeIfDocker('backfillEmbeddings (integration)', () => {
       expect(error.result).toMatchObject({
         completed: false,
         inserted: 0,
+        skipped: 1,
         failed: 1,
         requests: 1,
       });
       expect(embedTexts).toHaveBeenCalledTimes(1);
-      expect(await embeddingCount()).toBe(0);
+      expect(await embeddingCount()).toBe(1);
+      const stored = await pool.query<{ embedding: unknown; model: string }>(
+        'SELECT embedding, model FROM message_embeddings WHERE message_id = $1',
+        [existing.id],
+      );
+      expect(stored.rows[0].model).toBe(MODEL);
+      expect(String(stored.rows[0].embedding)).toBe(
+        `[${oneHot(0).join(',')}]`,
+      );
+      expect(await backfillStatus()).toBe('failed');
+    },
+  );
+
+  it.each(extremeVectors)(
+    'normalizes %s provider vectors before persistence',
+    async (_label, vector) => {
+      const message = await seedMessage('extreme provider vector');
+      const result = await backfillEmbeddings(
+        pg.url,
+        makeEmbedder(async () => [vector]),
+      );
+      expect(result).toMatchObject({ completed: true, inserted: 1 });
+
+      const stored = await pool.query<{
+        norm: number;
+        distance: number;
+      }>(
+        `SELECT vector_norm(embedding) AS norm,
+                (embedding <=> embedding) AS distance
+           FROM message_embeddings
+          WHERE message_id = $1`,
+        [message.id],
+      );
+      expect(Number.isFinite(stored.rows[0].norm)).toBe(true);
+      expect(stored.rows[0].norm).toBeGreaterThan(0);
+      expect(Number.isFinite(stored.rows[0].distance)).toBe(true);
+    },
+  );
+
+  it('preserves ordinary provider vectors that are safe for float32 cosine', async () => {
+    const vector = vectorWithValues([0.25, -0.5]);
+    const message = await seedMessage('ordinary provider vector');
+    const result = await backfillEmbeddings(
+      pg.url,
+      makeEmbedder(async () => [vector]),
+    );
+    expect(result).toMatchObject({ completed: true, inserted: 1 });
+
+    const stored = await pool.query<{ embedding: unknown; distance: number }>(
+      `SELECT embedding, (embedding <=> embedding) AS distance
+         FROM message_embeddings
+        WHERE message_id = $1`,
+      [message.id],
+    );
+    expect(String(stored.rows[0].embedding)).toBe(`[${vector.join(',')}]`);
+    expect(Number.isFinite(stored.rows[0].distance)).toBe(true);
+  });
+
+  it.each(extremeVectors)(
+    'refuses preflight with an existing %s unrankable row',
+    async (_label, vector) => {
+      const existing = await seedMessage('existing unrankable');
+      await seedVector(existing.id, vector);
+      const fixture = await pool.query<{ distance: number }>(
+        'SELECT (embedding <=> embedding) AS distance FROM message_embeddings WHERE message_id = $1',
+        [existing.id],
+      );
+      expect(Number.isFinite(fixture.rows[0].distance)).toBe(false);
+      const embedTexts = jest.fn(async (texts: string[]) =>
+        texts.map(() => oneHot(0)),
+      );
+
+      const error = await expectBackfillError(
+        backfillEmbeddings(pg.url, makeEmbedder(embedTexts)),
+      );
+      expect(error.message).toMatch(/unrankable embedding vectors/);
+      expect(error.result.requests).toBe(0);
+      expect(embedTexts).not.toHaveBeenCalled();
+      expect(await backfillStatus()).toBe('failed');
+    },
+  );
+
+  it.each(extremeVectors)(
+    'rechecks %s unrankable rows before completion',
+    async (_label, vector) => {
+      await seedMessage('current', 10);
+      const late = await seedMessage('late unrankable', 20);
+      const embeddings = makeEmbedder(async (texts) => {
+        await seedVector(late.id, vector);
+        return texts.map(() => oneHot(0));
+      });
+
+      const error = await expectBackfillError(
+        backfillEmbeddings(pg.url, embeddings),
+      );
+      expect(error.message).toMatch(/before completion/);
+      expect(error.result).toMatchObject({
+        completed: false,
+        inserted: 1,
+        skipped: 1,
+        requests: 1,
+      });
       expect(await backfillStatus()).toBe('failed');
     },
   );
@@ -600,6 +832,31 @@ describeIfDocker('backfillEmbeddings (integration)', () => {
       backfillEmbeddings(pg.url, makeEmbedder(embedTexts)),
     );
     expect(error.message).toMatch(/unexpected embedding model or dimensions/);
+    expect(error.result).toMatchObject({ skipped: 1, requests: 0 });
+    expect(embedTexts).not.toHaveBeenCalled();
+    expect(await embeddingCount()).toBe(1);
+    expect(await backfillStatus()).toBe('failed');
+  });
+
+  it('aborts preflight on an existing zero-norm row', async () => {
+    const existing = await seedMessage('existing zero');
+    await pool.query(
+      `INSERT INTO message_embeddings (message_id, embedding, model)
+       VALUES ($1, $2::vector, $3)`,
+      [
+        existing.id,
+        `[${new Array<number>(EMBEDDING_DIMENSIONS).fill(0).join(',')}]`,
+        MODEL,
+      ],
+    );
+    const embedTexts = jest.fn(async (texts: string[]) =>
+      texts.map(() => oneHot(0)),
+    );
+
+    const error = await expectBackfillError(
+      backfillEmbeddings(pg.url, makeEmbedder(embedTexts)),
+    );
+    expect(error.message).toMatch(/unrankable embedding vectors/);
     expect(error.result).toMatchObject({ skipped: 1, requests: 0 });
     expect(embedTexts).not.toHaveBeenCalled();
     expect(await embeddingCount()).toBe(1);
@@ -698,6 +955,88 @@ describeIfDocker('backfillEmbeddings (integration)', () => {
 
     expect(firstResult).toMatchObject({ completed: true, inserted: 1 });
     expect(await backfillStatus()).toBe('completed');
+  });
+
+  it('uses the 64-message canary default when cap environment is unset', async () => {
+    for (const name of CAP_ENV) {
+      delete process.env[name];
+    }
+    for (let index = 0; index < 65; index += 1) {
+      await seedMessage('default message cap');
+    }
+    const embedTexts = jest.fn(async (texts: string[]) =>
+      texts.map(() => oneHot(0)),
+    );
+
+    const error = await expectBackfillError(
+      backfillEmbeddings(pg.url, makeEmbedder(embedTexts)),
+    );
+    expect(error.message).toMatch(/message cap exhausted/);
+    expect(error.result).toEqual({
+      completed: false,
+      inserted: 64,
+      skipped: 0,
+      failed: 0,
+      requests: 1,
+    });
+    expect(embedTexts).toHaveBeenCalledTimes(1);
+    expect(embedTexts.mock.calls[0][0].length).toBe(64);
+    expect(await embeddingCount()).toBe(64);
+    expect(await backfillStatus()).toBe('failed');
+  });
+
+  it('uses the one-request canary default when cap environment is unset', async () => {
+    for (const name of CAP_ENV) {
+      delete process.env[name];
+    }
+    process.env.EMBEDDING_BACKFILL_MAX_MESSAGES = '65';
+    for (let index = 0; index < 65; index += 1) {
+      await seedMessage('default request cap');
+    }
+    const embedTexts = jest.fn(async (texts: string[]) =>
+      texts.map(() => oneHot(0)),
+    );
+
+    const error = await expectBackfillError(
+      backfillEmbeddings(pg.url, makeEmbedder(embedTexts)),
+    );
+    expect(error.message).toMatch(/request cap exhausted/);
+    expect(error.result).toEqual({
+      completed: false,
+      inserted: 64,
+      skipped: 0,
+      failed: 1,
+      requests: 1,
+    });
+    expect(embedTexts).toHaveBeenCalledTimes(1);
+    expect(await embeddingCount()).toBe(64);
+    expect(await backfillStatus()).toBe('failed');
+  });
+
+  it('uses the 1000ms request interval default when cap environment is unset', async () => {
+    for (const name of CAP_ENV) {
+      delete process.env[name];
+    }
+    process.env.EMBEDDING_BACKFILL_MAX_MESSAGES = '65';
+    process.env.EMBEDDING_BACKFILL_MAX_REQUESTS = '2';
+    for (let index = 0; index < 65; index += 1) {
+      await seedMessage('default interval');
+    }
+    const startedAt: number[] = [];
+    const embeddings = makeEmbedder(async (texts) => {
+      startedAt.push(Date.now());
+      return texts.map(() => oneHot(0));
+    });
+
+    const result = await backfillEmbeddings(pg.url, embeddings);
+    expect(result).toEqual({
+      completed: true,
+      inserted: 65,
+      skipped: 0,
+      failed: 0,
+      requests: 2,
+    });
+    expect(startedAt[1] - startedAt[0]).toBeGreaterThanOrEqual(900);
   });
 
   it('fails instead of reporting completion when the message cap is exhausted', async () => {

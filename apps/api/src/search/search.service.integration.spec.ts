@@ -36,6 +36,14 @@ async function expectToReject(promise: Promise<unknown>): Promise<unknown> {
 // seeded rows and the runtime query embedding come from this mapping.
 const fakeEmbedder = keywordEmbedder(['alpha', 'beta', 'gamma']);
 
+function vectorWithValues(values: number[]): number[] {
+  const vector = new Array<number>(fakeEmbedder.dimensions).fill(0);
+  values.forEach((value, index) => {
+    vector[index] = value;
+  });
+  return vector;
+}
+
 interface SeededMessage {
   messageId: string;
   conversationId: string;
@@ -260,10 +268,127 @@ describeIfDocker('SearchService (integration)', () => {
     expect(embedText).not.toHaveBeenCalled();
   });
 
-  it('refuses a provider query vector with unexpected dimensions', async () => {
+  const extremeVectors: Array<[string, number[]]> = [
+    ['large', vectorWithValues([3.4e38, 3.4e38])],
+    ['small', vectorWithValues([1e-30])],
+  ];
+
+  it('excludes an old-model row committed while the query embedding is in flight', async () => {
+    const current = await seedMessage(
+      pool,
+      accountAId,
+      'Current',
+      'beta current',
+      1,
+    );
+    let notifyProviderStarted: () => void = () => undefined;
+    const providerStarted = new Promise<void>((resolve) => {
+      notifyProviderStarted = resolve;
+    });
+    let releaseProvider: () => void = () => undefined;
+    const providerRelease = new Promise<void>((resolve) => {
+      releaseProvider = resolve;
+    });
+    const concurrent = new SearchService(drizzle(pool, { schema }), {
+      ...fakeEmbedder,
+      embedText: async () => {
+        notifyProviderStarted();
+        await providerRelease;
+        return oneHot(0);
+      },
+    });
+
+    const pending = concurrent.search(String(accountAId), 'alpha');
+    await providerStarted;
+    const stale = await seedMessage(
+      pool,
+      accountAId,
+      'Stale',
+      'alpha stale',
+      null,
+    );
+    await pool.query(
+      `INSERT INTO message_embeddings (message_id, embedding, model)
+       VALUES ($1, $2::vector, 'old-model')`,
+      [stale.messageId, toVectorLiteral(oneHot(0))],
+    );
+    releaseProvider();
+
+    const hits = await pending;
+    expect(hits.map((hit) => hit.messageId)).toEqual([current.messageId]);
+    expect(Number.isFinite(hits[0].score)).toBe(true);
+  });
+
+  it('excludes an existing zero-norm row instead of ranking a NaN score', async () => {
+    const valid = await seedMessage(
+      pool,
+      accountAId,
+      'Valid',
+      'beta valid',
+      1,
+    );
+    const zero = await seedMessage(
+      pool,
+      accountAId,
+      'Zero',
+      'alpha zero',
+      null,
+    );
+    await pool.query(
+      `INSERT INTO message_embeddings (message_id, embedding, model)
+       VALUES ($1, $2::vector, $3)`,
+      [
+        zero.messageId,
+        toVectorLiteral(new Array<number>(fakeEmbedder.dimensions).fill(0)),
+        fakeEmbedder.model,
+      ],
+    );
+
+    const hits = await service.search(String(accountAId), 'alpha');
+    expect(hits.map((hit) => hit.messageId)).toEqual([valid.messageId]);
+    expect(Number.isFinite(hits[0].score)).toBe(true);
+  });
+
+  it.each(extremeVectors)(
+    'excludes an existing %s unrankable row from ranking',
+    async (_label, vector) => {
+      const valid = await seedMessage(
+        pool,
+        accountAId,
+        'Valid',
+        'beta valid',
+        1,
+      );
+      const invalid = await seedMessage(
+        pool,
+        accountAId,
+        'Invalid',
+        'alpha invalid',
+        null,
+      );
+      await pool.query(
+        `INSERT INTO message_embeddings (message_id, embedding, model)
+         VALUES ($1, $2::vector, $3)`,
+        [invalid.messageId, toVectorLiteral(vector), fakeEmbedder.model],
+      );
+      const fixture = await pool.query<{ distance: number }>(
+        'SELECT (embedding <=> embedding) AS distance FROM message_embeddings WHERE message_id = $1',
+        [invalid.messageId],
+      );
+      expect(Number.isFinite(fixture.rows[0].distance)).toBe(false);
+
+      const hits = await service.search(String(accountAId), 'alpha');
+      expect(hits.map((hit) => hit.messageId)).toEqual([valid.messageId]);
+      expect(Number.isFinite(hits[0].score)).toBe(true);
+    },
+  );
+
+  it('sanitizes embedding provider query failures as ServiceUnavailableException', async () => {
     const unavailable = new SearchService(drizzle(pool, { schema }), {
       ...fakeEmbedder,
-      embedText: async () => oneHot(0, fakeEmbedder.dimensions - 1),
+      embedText: async () => {
+        throw new Error('provider-secret-body');
+      },
     });
 
     const err = await expectToReject(
@@ -271,9 +396,56 @@ describeIfDocker('SearchService (integration)', () => {
     );
     expect(err).toBeInstanceOf(ServiceUnavailableException);
     expect((err as ServiceUnavailableException).message).toMatch(
-      /query vector with unexpected dimensions; reindex embeddings/,
+      /provider request failed/,
+    );
+    expect((err as ServiceUnavailableException).message).not.toContain(
+      'provider-secret-body',
     );
   });
+
+  const invalidQueryVectors: Array<[string, unknown]> = [
+    ['wrong dimensions', oneHot(0, fakeEmbedder.dimensions - 1)],
+    ['zero norm', new Array<number>(fakeEmbedder.dimensions).fill(0)],
+    ['float32 underflow', vectorWithValues([1e-50])],
+    ['float32 overflow', vectorWithValues([1e100])],
+    ['NaN', [Number.NaN, ...oneHot(0).slice(1)]],
+    ['Infinity', [Number.POSITIVE_INFINITY, ...oneHot(0).slice(1)]],
+    ['a malformed element', ['bad', ...oneHot(0).slice(1)]],
+  ];
+
+  it.each(invalidQueryVectors)(
+    'refuses a provider query vector with %s',
+    async (_label, vector) => {
+      const unavailable = new SearchService(drizzle(pool, { schema }), {
+        ...fakeEmbedder,
+        embedText: async () => vector as number[],
+      });
+
+      const err = await expectToReject(
+        unavailable.search(String(accountAId), 'alpha'),
+      );
+      expect(err).toBeInstanceOf(ServiceUnavailableException);
+      expect((err as ServiceUnavailableException).message).toMatch(
+        /invalid query vector; reindex embeddings/,
+      );
+    },
+  );
+
+  it.each(extremeVectors)(
+    'normalizes %s query vectors before ranking',
+    async (_label, vector) => {
+      await seedMessage(pool, accountAId, 'Alpha', 'alpha', 0);
+      await seedMessage(pool, accountAId, 'Beta', 'beta', 1);
+      const extreme = new SearchService(drizzle(pool, { schema }), {
+        ...fakeEmbedder,
+        embedText: async () => vector,
+      });
+
+      const hits = await extreme.search(String(accountAId), 'alpha');
+      expect(hits.length).toBe(2);
+      expect(hits.every((hit) => Number.isFinite(hit.score))).toBe(true);
+    },
+  );
 
   it('refuses with ServiceUnavailableException when embeddings are not configured', async () => {
     await pool.query(
