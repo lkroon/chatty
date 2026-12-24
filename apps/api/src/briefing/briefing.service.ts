@@ -9,7 +9,7 @@ import type {
   BriefingTask,
 } from '@contracts/briefing';
 import type { ProposalCard } from '@contracts/proposal';
-import { OpencodeService } from '../opencode/opencode.service';
+import { OpenrouterService } from '../openrouter/openrouter.service';
 import { GoogleTokenService } from '../google/google-token.service';
 import { NotConnectedError } from '../google/errors';
 import { ProposalsService } from '../proposals/proposals.service';
@@ -45,7 +45,7 @@ export class BriefingService {
 
   constructor(
     private readonly tokens: GoogleTokenService,
-    private readonly opencode: OpencodeService,
+    private readonly openrouter: OpenrouterService,
     @Inject(CALENDAR_FETCHER) private readonly fetchEvents: CalendarFetcher,
     @Inject(GMAIL_FETCHER) private readonly fetchMail: GmailFetcher,
     @Inject(TASKS_FETCHER) private readonly fetchTasks: TasksFetcher,
@@ -151,7 +151,6 @@ export class BriefingService {
   async build(accountId: number, model: string): Promise<Briefing> {
     const items = await this.buildItems(accountId);
     const summary = await this.summarize(
-      accountId,
       model,
       items.date,
       items.timeZone,
@@ -197,7 +196,6 @@ export class BriefingService {
   }
 
   private async summarize(
-    accountId: number,
     model: string,
     date: string,
     timeZone: string,
@@ -238,12 +236,8 @@ export class BriefingService {
       let text = '';
       // No `tools` key at all: this context holds private mail, and a tool
       // call from here would be an exfiltration channel.
-      for await (const chunk of this.opencode.streamChatCompletion({
+      for await (const chunk of this.openrouter.streamChatCompletion({
         model,
-        // Scoped to the day, not just the account: a stable id means every
-        // regeneration appends to one upstream conversation, and refreshes
-        // are no longer once a morning.
-        sessionId: `briefing-${accountId}-${date}`,
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: payload },

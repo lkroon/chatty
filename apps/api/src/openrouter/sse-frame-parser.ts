@@ -3,8 +3,9 @@
  * `data:` line in the frame (per the SSE spec, multiple `data:` lines
  * inside one frame join with `\n`), plus the `event:` name if present.
  * Frames with no `data:` line at all (e.g. a bare comment or `id:` line)
- * are dropped by the parser below — the OpenCode upstream isn't expected
- * to send them, and there'd be nothing useful to hand back.
+ * are dropped by the parser below — the OpenRouter upstream's idle
+ * keep-alive (`: OPENROUTER PROCESSING`) is exactly such a frame, and
+ * there'd be nothing useful to hand back.
  */
 export interface SseFrame {
   event?: string;
@@ -63,7 +64,7 @@ export class SseFrameParser {
         event = line.slice(6).replace(/^ /, '').trim();
       }
       // id:/retry: and comment lines (leading ":") intentionally ignored
-      // — the OpenCode upstream isn't expected to use them.
+      // — the OpenRouter upstream only uses them for idle keep-alives.
     }
     if (dataLines.length === 0) {
       return null;

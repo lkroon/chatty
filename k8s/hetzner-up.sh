@@ -56,7 +56,7 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
 # Every key the app reads from the Secret. BRAVE_SEARCH_API_KEY is required,
 # not optional: values.yaml ships webSearchEnabled: true with
 # searchProvider: brave, and the pod deliberately fails at boot without it.
-SECRET_KEYS=(OPENCODE_API_KEY GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET SESSION_SECRET BRAVE_SEARCH_API_KEY)
+SECRET_KEYS=(OPENROUTER_API_KEY GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET SESSION_SECRET BRAVE_SEARCH_API_KEY)
 SECRET_ARGS=()
 for key in "${SECRET_KEYS[@]}"; do
   value=$(grep -E "^${key}=" "$SECRET_ENV" | tail -n1 | cut -d= -f2- || true)

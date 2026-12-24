@@ -18,7 +18,7 @@ async function startFakeUpstream(
   };
 }
 
-// Same fixture pattern as opencode-client.spec.ts: a real (throwaway) HTTP
+// Same fixture pattern as openrouter-client.spec.ts: a real (throwaway) HTTP
 // server, so the client's fetch behavior — headers, body, status mapping —
 // is what's actually exercised.
 describe('EmbeddingClient (against a real fake-upstream HTTP server)', () => {
@@ -117,6 +117,34 @@ describe('EmbeddingClient (against a real fake-upstream HTTP server)', () => {
       await fake.close();
     }
   });
+
+  const malformedPayloads: Array<[string, unknown]> = [
+    ['null document', null],
+    ['missing data', {}],
+    ['non-array data', { data: {} }],
+    ['null entry', { data: [null] }],
+    ['missing embedding', { data: [{}] }],
+    ['non-array embedding', { data: [{ embedding: {} }] }],
+  ];
+
+  it.each(malformedPayloads)(
+    'rejects a malformed success payload with %s',
+    async (_label, payload) => {
+      const fake = await startFakeUpstream((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(payload));
+      });
+
+      try {
+        const client = new EmbeddingClient(fake.baseUrl, 'k');
+        await expect(
+          client.embed({ model: 'm', input: ['hi'], dimensions: 1536 }),
+        ).rejects.toThrow('embedding provider returned a mismatched response');
+      } finally {
+        await fake.close();
+      }
+    },
+  );
 
   it('rejects invalid JSON with our own sentence, not a JSON.parse stack', async () => {
     const fake = await startFakeUpstream((_req, res) => {

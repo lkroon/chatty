@@ -7,7 +7,7 @@ import { ChatModule } from './chat.module';
 import { CONVERSATION_STORE } from './conversation-store';
 import { InMemoryConversationStore } from './in-memory-conversation-store';
 import { InMemoryUsageService, USAGE_SERVICE } from './in-memory-usage-service';
-import { OpencodeService } from '../opencode/opencode.service';
+import { OpenrouterService } from '../openrouter/openrouter.service';
 
 /**
  * End-to-end proof (real Node HTTP servers on both ends, no mocks) that
@@ -80,7 +80,7 @@ describe('POST /chat (real HTTP end to end, fake upstream)', () => {
     const fake = await startFakeUpstream(async (req, res) => {
       if (req.url === '/models') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ data: [] }));
+        res.end(JSON.stringify({ data: [{ id: 'glm-5.3' }] }));
         return;
       }
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -98,9 +98,9 @@ describe('POST /chat (real HTTP end to end, fake upstream)', () => {
       res.end();
     });
 
-    process.env.OPENCODE_BASE_URL = fake.baseUrl;
-    process.env.OPENCODE_API_KEY = 'test-key';
-    process.env.OPENCODE_MODELS = '';
+    process.env.OPENROUTER_BASE_URL = fake.baseUrl;
+    process.env.OPENROUTER_API_KEY = 'test-key';
+    process.env.OPENROUTER_MODELS = '';
 
     const moduleRef = await Test.createTestingModule({
       imports: [ChatModule],
@@ -114,7 +114,7 @@ describe('POST /chat (real HTTP end to end, fake upstream)', () => {
       .useClass(InMemoryUsageService)
       .compile();
 
-    moduleRef.get(OpencodeService).getModels = () => [
+    moduleRef.get(OpenrouterService).getModels = () => [
       { id: 'glm-5.3', label: 'glm-5.3', family: 'test' },
     ];
 
@@ -189,7 +189,7 @@ describe('POST /chat (real HTTP end to end, fake upstream)', () => {
       .useValue(store)
       .overrideProvider(USAGE_SERVICE)
       .useValue(usage)
-      .overrideProvider(OpencodeService)
+      .overrideProvider(OpenrouterService)
       .useValue({
         getModels: () => [{ id: 'allowed', label: 'allowed', family: 'test' }],
       })

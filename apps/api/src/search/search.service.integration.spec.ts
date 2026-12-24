@@ -87,13 +87,18 @@ describeIfDocker('SearchService (integration)', () => {
 
   beforeEach(async () => {
     await pool.query(
-      'TRUNCATE message_embeddings, messages, conversations, accounts RESTART IDENTITY CASCADE',
+      'TRUNCATE message_embeddings, messages, conversations, accounts, embedding_backfill_state RESTART IDENTITY CASCADE',
     );
     const { rows } = await pool.query<{ id: number }>(
       `INSERT INTO accounts (email) VALUES ('a@example.com'), ('b@example.com') RETURNING id`,
     );
     accountAId = rows[0].id;
     accountBId = rows[1].id;
+    await pool.query(
+      `INSERT INTO embedding_backfill_state (id, status, model, dimensions)
+       VALUES (1, 'completed', $1, $2)`,
+      [fakeEmbedder.model, fakeEmbedder.dimensions],
+    );
   });
 
   it('ranks the semantically closest message first with a full SearchHit shape', async () => {
@@ -113,6 +118,36 @@ describeIfDocker('SearchService (integration)', () => {
     expect(hits[1].messageId).toBe(beta.messageId);
     expect(hits[1].score).toBeCloseTo(0, 5);
     expect(hits[0].createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+  });
+
+  it('prioritizes case-insensitive exact matches before the result limit', async () => {
+    const closestExact = await seedMessage(
+      pool,
+      accountAId,
+      'Closest exact',
+      'news alpha',
+      0,
+    );
+    const exact = await seedMessage(
+      pool,
+      accountAId,
+      'Exact but semantically distant',
+      'Daily NEWS roundup',
+      1,
+    );
+    for (let index = 0; index < 21; index += 1) {
+      await seedMessage(pool, accountAId, `Other ${index}`, 'alpha', 0);
+    }
+    const service = new SearchService(drizzle(pool, { schema }), {
+      ...fakeEmbedder,
+      embedText: async () => oneHot(0),
+    });
+
+    const hits = await service.search(String(accountAId), 'news');
+
+    expect(hits).toHaveLength(20);
+    expect(hits[0].messageId).toBe(closestExact.messageId);
+    expect(hits[1].messageId).toBe(exact.messageId);
   });
 
   it("never returns another account's messages", async () => {
@@ -140,13 +175,123 @@ describeIfDocker('SearchService (integration)', () => {
     expect(hits).toEqual([]);
   });
 
+  it.each(['pending', 'running', 'failed'])(
+    'refuses search with ServiceUnavailableException while backfill state is %s',
+    async (status) => {
+      await pool.query(
+        'UPDATE embedding_backfill_state SET status = $1 WHERE id = 1',
+        [status],
+      );
+      const embedText = jest.fn();
+      const unavailable = new SearchService(drizzle(pool, { schema }), {
+        ...fakeEmbedder,
+        embedText,
+      });
+
+      const err = await expectToReject(
+        unavailable.search(String(accountAId), 'alpha'),
+      );
+      expect(err).toBeInstanceOf(ServiceUnavailableException);
+      expect((err as ServiceUnavailableException).message).toMatch(
+        status === 'failed' ? /unavailable/ : /indexing/,
+      );
+      expect(embedText).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses completed state with missing metadata until reindexing', async () => {
+    await pool.query(
+      'UPDATE embedding_backfill_state SET model = NULL, dimensions = NULL WHERE id = 1',
+    );
+    const embedText = jest.fn();
+    const unavailable = new SearchService(drizzle(pool, { schema }), {
+      ...fakeEmbedder,
+      embedText,
+    });
+
+    const err = await expectToReject(
+      unavailable.search(String(accountAId), 'alpha'),
+    );
+    expect(err).toBeInstanceOf(ServiceUnavailableException);
+    expect((err as ServiceUnavailableException).message).toMatch(
+      /metadata is missing; reindex embeddings/,
+    );
+    expect(embedText).not.toHaveBeenCalled();
+  });
+
+  it('refuses completed state when the embedding model differs', async () => {
+    await pool.query(
+      `UPDATE embedding_backfill_state SET model = 'stale-model' WHERE id = 1`,
+    );
+    const embedText = jest.fn();
+    const unavailable = new SearchService(drizzle(pool, { schema }), {
+      ...fakeEmbedder,
+      embedText,
+    });
+
+    const err = await expectToReject(
+      unavailable.search(String(accountAId), 'alpha'),
+    );
+    expect(err).toBeInstanceOf(ServiceUnavailableException);
+    expect((err as ServiceUnavailableException).message).toMatch(
+      /embedding model differs.*reindex embeddings/,
+    );
+    expect(embedText).not.toHaveBeenCalled();
+  });
+
+  it('refuses completed state when the embedding dimensions differ', async () => {
+    await pool.query(
+      'UPDATE embedding_backfill_state SET dimensions = $1 WHERE id = 1',
+      [fakeEmbedder.dimensions - 1],
+    );
+    const embedText = jest.fn();
+    const unavailable = new SearchService(drizzle(pool, { schema }), {
+      ...fakeEmbedder,
+      embedText,
+    });
+
+    const err = await expectToReject(
+      unavailable.search(String(accountAId), 'alpha'),
+    );
+    expect(err).toBeInstanceOf(ServiceUnavailableException);
+    expect((err as ServiceUnavailableException).message).toMatch(
+      /embedding dimensions differ.*reindex embeddings/,
+    );
+    expect(embedText).not.toHaveBeenCalled();
+  });
+
+  it('refuses a provider query vector with unexpected dimensions', async () => {
+    const unavailable = new SearchService(drizzle(pool, { schema }), {
+      ...fakeEmbedder,
+      embedText: async () => oneHot(0, fakeEmbedder.dimensions - 1),
+    });
+
+    const err = await expectToReject(
+      unavailable.search(String(accountAId), 'alpha'),
+    );
+    expect(err).toBeInstanceOf(ServiceUnavailableException);
+    expect((err as ServiceUnavailableException).message).toMatch(
+      /query vector with unexpected dimensions; reindex embeddings/,
+    );
+  });
+
   it('refuses with ServiceUnavailableException when embeddings are not configured', async () => {
+    await pool.query(
+      `UPDATE embedding_backfill_state
+          SET model = 'stale-model', dimensions = 1
+        WHERE id = 1`,
+    );
     const unconfigured = new SearchService(
       drizzle(pool, { schema }),
       disabledEmbedder(),
     );
-    const err = await expectToReject(unconfigured.search(String(accountAId), 'alpha'));
+    const err = await expectToReject(
+      unconfigured.search(String(accountAId), 'alpha'),
+    );
     expect(err).toBeInstanceOf(ServiceUnavailableException);
+    expect((err as ServiceUnavailableException).message).toBe(
+      'search is unavailable because embeddings are not configured',
+    );
   });
 });
 
@@ -192,12 +337,17 @@ describeIfDocker('SearchModule wiring (integration)', () => {
   beforeEach(async () => {
     const client = new Pool({ connectionString: pg.url });
     await client.query(
-      'TRUNCATE message_embeddings, messages, conversations, accounts RESTART IDENTITY CASCADE',
+      'TRUNCATE message_embeddings, messages, conversations, accounts, embedding_backfill_state RESTART IDENTITY CASCADE',
     );
     const { rows } = await client.query<{ id: number }>(
       `INSERT INTO accounts (email) VALUES ('search-a@example.com') RETURNING id`,
     );
     accountId = rows[0].id;
+    await client.query(
+      `INSERT INTO embedding_backfill_state (id, status, model, dimensions)
+       VALUES (1, 'completed', $1, $2)`,
+      [fakeEmbedder.model, fakeEmbedder.dimensions],
+    );
     await seedMessage(client, accountId, 'Alpha chat', 'all about alpha', 0);
     await client.end();
   });
@@ -215,6 +365,22 @@ describeIfDocker('SearchModule wiring (integration)', () => {
       .get('/search?q=%20%20')
       .set('x-test-account-id', String(accountId))
       .expect(400);
+  });
+
+  it('GET /search returns 503 while indexing is incomplete', async () => {
+    const client = new Pool({ connectionString: pg.url });
+    try {
+      await client.query(
+        `UPDATE embedding_backfill_state SET status = 'pending' WHERE id = 1`,
+      );
+      const res = await request(app.getHttpServer())
+        .get('/search?q=alpha')
+        .set('x-test-account-id', String(accountId))
+        .expect(503);
+      expect(res.body.message).toMatch(/indexing/);
+    } finally {
+      await client.end();
+    }
   });
 
   it('GET /search?q= returns the ranked hits for the session account', async () => {

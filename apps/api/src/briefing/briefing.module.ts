@@ -1,6 +1,6 @@
 import { Module } from '@nestjs/common';
 import { GoogleModule } from '../google/google.module';
-import { OpencodeModule } from '../opencode/opencode.module';
+import { OpenrouterModule } from '../openrouter/openrouter.module';
 import { ProposalsModule } from '../proposals/proposals.module';
 import { TasksModule } from '../tasks/tasks.module';
 import { BriefingController } from './briefing.controller';
@@ -20,7 +20,7 @@ import { fetchCompletedToday, fetchDueTasks } from './tasks-source';
 // global fetch.
 @Module({
   // TasksModule for the account's lists: both task sections read every one.
-  imports: [GoogleModule, OpencodeModule, ProposalsModule, TasksModule],
+  imports: [GoogleModule, OpenrouterModule, ProposalsModule, TasksModule],
   controllers: [BriefingController],
   providers: [
     BriefingService,

@@ -36,7 +36,7 @@ const LEGACY_MODEL_STORAGE_KEY = 'oc-model';
  * the first available model, so a retired id degrades instead of breaking.
  * Once the user picks anything, their stored choice wins for good.
  */
-const PREFERRED_DEFAULT_MODEL_ID = 'glm-5.3-flash';
+const PREFERRED_DEFAULT_MODEL_ID = 'z-ai/glm-5.3-flash';
 
 /**
  * Signal-based store for the chat feature: conversation list, active
@@ -68,6 +68,7 @@ export class ChatStore {
   readonly searchQuery = signal('');
   /** Hits for the last fired search; empty when idle. */
   readonly searchHits = signal<SearchHit[]>([]);
+  readonly searchError = signal<string | null>(null);
   readonly isSearching = signal(false);
   /** True while a non-empty query is in the box — the sidebar swaps lists on it. */
   readonly isSearchActive = computed(() => this.searchQuery().trim() !== '');
@@ -130,7 +131,7 @@ export class ChatStore {
 
   /** Debounce timer for the sidebar search (B4). */
   private searchTimer: ReturnType<typeof setTimeout> | undefined;
-  /** Monotonic id of the last fired search — stale responses are dropped. */
+  /** Monotonic id of the latest search input — stale responses are dropped. */
   private searchSequence = 0;
 
   constructor() {
@@ -225,52 +226,56 @@ export class ChatStore {
 
   /**
    * The sidebar search input, debounced ~300ms: typing resets the timer,
-   * a quiet stretch fires the query. An emptied box returns to the
-   * conversation list immediately — no request, hits cleared.
+   * a quiet stretch fires the query. New input clears stale hits; an emptied
+   * box returns to the conversation list immediately — no request.
    */
   onSearchInput(query: string): void {
+    const sequence = ++this.searchSequence;
     this.searchQuery.set(query);
+    this.searchHits.set([]);
+    this.searchError.set(null);
     if (this.searchTimer !== undefined) {
       clearTimeout(this.searchTimer);
     }
     const trimmed = query.trim();
     if (!trimmed) {
-      this.searchHits.set([]);
       this.isSearching.set(false);
       return;
     }
     this.isSearching.set(true);
-    this.searchTimer = setTimeout(() => this.runSearch(trimmed), 300);
+    this.searchTimer = setTimeout(() => this.runSearch(trimmed, sequence), 300);
   }
 
   /** Clears the search and returns to the conversation list. */
   clearSearch(): void {
+    ++this.searchSequence;
     if (this.searchTimer !== undefined) {
       clearTimeout(this.searchTimer);
     }
     this.searchQuery.set('');
     this.searchHits.set([]);
+    this.searchError.set(null);
     this.isSearching.set(false);
   }
 
-  private runSearch(query: string): void {
-    const sequence = ++this.searchSequence;
+  private runSearch(query: string, sequence: number): void {
     this.api.search(query).subscribe({
       next: (hits) => {
         // The query may have changed (or been cleared) while this was in
         // flight — only the newest search may write its results.
-        if (sequence !== this.searchSequence || !this.isSearchActive()) {
+        if (sequence !== this.searchSequence || query !== this.searchQuery().trim()) {
           return;
         }
         this.searchHits.set(hits);
+        this.searchError.set(null);
         this.isSearching.set(false);
       },
       error: () => {
-        if (sequence !== this.searchSequence || !this.isSearchActive()) {
+        if (sequence !== this.searchSequence || query !== this.searchQuery().trim()) {
           return;
         }
         this.isSearching.set(false);
-        this.error.set('Search failed. Please try again.');
+        this.searchError.set('Search is unavailable or still indexing. Please try again later.');
       },
     });
   }

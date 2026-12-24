@@ -162,14 +162,14 @@ describe('ChatStore', () => {
     localStorage.removeItem('chatty-model-choice');
   });
 
-  it('prefers glm-5.3-flash over list order when nothing is stored', () => {
+  it('prefers z-ai/glm-5.3-flash over list order when nothing is stored', () => {
     TestBed.resetTestingModule();
     api = new FakeChatApi();
     // Deliberately not first: models[0] is what the old behaviour picked, and
     // upstream list order is nobody's decision.
     api.models = [
       { id: 'model-a', label: 'Model A', family: 'fam' },
-      { id: 'glm-5.3-flash', label: 'glm-5.3-flash', family: 'opencode' },
+      { id: 'z-ai/glm-5.3-flash', label: 'z-ai/glm-5.3-flash', family: 'openrouter' },
     ];
     TestBed.configureTestingModule({
       providers: [
@@ -179,7 +179,7 @@ describe('ChatStore', () => {
       ],
     });
     store = TestBed.inject(ChatStore);
-    expect(store.selectedModelId()).toBe('glm-5.3-flash');
+    expect(store.selectedModelId()).toBe('z-ai/glm-5.3-flash');
   });
 
   it('lets a stored choice beat the preferred default', () => {
@@ -188,7 +188,7 @@ describe('ChatStore', () => {
     api = new FakeChatApi();
     api.models = [
       { id: 'model-a', label: 'Model A', family: 'fam' },
-      { id: 'glm-5.3-flash', label: 'glm-5.3-flash', family: 'opencode' },
+      { id: 'z-ai/glm-5.3-flash', label: 'z-ai/glm-5.3-flash', family: 'openrouter' },
     ];
     TestBed.configureTestingModule({
       providers: [
@@ -220,7 +220,7 @@ describe('ChatStore', () => {
     api = new FakeChatApi();
     api.models = [
       { id: 'model-b', label: 'Model B', family: 'fam' },
-      { id: 'glm-5.3-flash', label: 'glm-5.3-flash', family: 'opencode' },
+      { id: 'z-ai/glm-5.3-flash', label: 'z-ai/glm-5.3-flash', family: 'openrouter' },
     ];
     TestBed.configureTestingModule({
       providers: [
@@ -230,7 +230,7 @@ describe('ChatStore', () => {
       ],
     });
     store = TestBed.inject(ChatStore);
-    expect(store.selectedModelId()).toBe('glm-5.3-flash');
+    expect(store.selectedModelId()).toBe('z-ai/glm-5.3-flash');
     expect(localStorage.getItem('oc-model')).toBeNull();
   });
 
@@ -317,35 +317,116 @@ describe('ChatStore', () => {
       expect(spy).toHaveBeenCalledTimes(1);
     });
 
-    it('drops a response that lands after the query was cleared', () => {
+    it('ignores an older response during the next debounce', () => {
+      const older = new Subject<SearchHit[]>();
+      const newer = new Subject<SearchHit[]>();
+      const olderHits = [{ ...api.searchHits[0], messageId: 'older' }];
+      const newerHits = [{ ...api.searchHits[0], messageId: 'newer' }];
+      spyOn(api, 'search').and.callFake((query) => (query === 'meaning' ? older : newer));
+
       store.onSearchInput('meaning');
-      jasmine.clock().tick(300); // request fired, response is `of()` = sync
-      // The interesting case is an async response arriving after a clear:
-      const pending = new Subject<SearchHit[]>();
-      spyOn(api, 'search').and.returnValue(pending);
-      store.onSearchInput('another');
       jasmine.clock().tick(300);
-      store.clearSearch();
-      pending.next(api.searchHits);
+      store.searchHits.set(api.searchHits);
+      store.onSearchInput('another');
       expect(store.searchHits()).toEqual([]);
+
+      older.next(olderHits);
+      expect(store.searchHits()).toEqual([]);
+      expect(store.isSearching()).toBeTrue();
+
+      jasmine.clock().tick(300);
+      newer.next(newerHits);
+      expect(store.searchHits()).toEqual(newerHits);
       expect(store.isSearching()).toBeFalse();
     });
 
-    it('drops an error without leaving the spinner on', () => {
+    it('ignores an older error during the next debounce', () => {
+      const older = new Subject<SearchHit[]>();
+      const newer = new Subject<SearchHit[]>();
+      spyOn(api, 'search').and.callFake((query) => (query === 'meaning' ? older : newer));
+
+      store.onSearchInput('meaning');
+      jasmine.clock().tick(300);
+      store.searchError.set('previous failure');
+      store.onSearchInput('another');
+      expect(store.searchError()).toBeNull();
+
+      older.error(new Error('stale'));
+      expect(store.searchError()).toBeNull();
+      expect(store.searchHits()).toEqual([]);
+      expect(store.isSearching()).toBeTrue();
+      expect(store.error()).toBeNull();
+
+      jasmine.clock().tick(300);
+      newer.error(new Error('current'));
+      expect(store.searchError()).toBe(
+        'Search is unavailable or still indexing. Please try again later.',
+      );
+      expect(store.isSearching()).toBeFalse();
+    });
+
+    it('invalidates an in-flight response on clearSearch even if the query returns', () => {
+      const stale = new Subject<SearchHit[]>();
+      const current = new Subject<SearchHit[]>();
+      const staleHits = [{ ...api.searchHits[0], messageId: 'stale' }];
+      const currentHits = [{ ...api.searchHits[0], messageId: 'current' }];
+      spyOn(api, 'search').and.returnValues(stale, current);
+
+      store.onSearchInput('meaning');
+      jasmine.clock().tick(300);
+      store.clearSearch();
+      stale.next(staleHits);
+      expect(store.searchHits()).toEqual([]);
+      expect(store.isSearching()).toBeFalse();
+
+      store.onSearchInput('meaning');
+      stale.next(staleHits);
+      expect(store.searchHits()).toEqual([]);
+      expect(store.isSearching()).toBeTrue();
+
+      jasmine.clock().tick(300);
+      current.next(currentHits);
+      expect(store.searchHits()).toEqual(currentHits);
+      expect(store.isSearching()).toBeFalse();
+    });
+
+    it('reports search failures separately from the message thread error', () => {
       spyOn(api, 'search').and.returnValue(throwError(() => new Error('boom')));
       store.onSearchInput('meaning');
       jasmine.clock().tick(300);
       expect(store.isSearching()).toBeFalse();
-      expect(store.error()).toContain('Search failed');
+      expect(store.searchError()).toBe(
+        'Search is unavailable or still indexing. Please try again later.',
+      );
+      expect(store.error()).toBeNull();
       expect(store.searchHits()).toEqual([]);
+    });
+
+    it('clears the search error on new input', () => {
+      store.searchError.set('previous failure');
+      store.onSearchInput('meaning');
+      expect(store.searchError()).toBeNull();
+      expect(store.isSearching()).toBeTrue();
+      store.clearSearch();
+    });
+
+    it('clears the search error after a successful search', () => {
+      store.onSearchInput('meaning');
+      store.searchError.set('previous failure');
+      jasmine.clock().tick(300);
+      expect(store.searchError()).toBeNull();
+      expect(store.searchHits()).toEqual(api.searchHits);
+      expect(store.isSearching()).toBeFalse();
     });
 
     it('clearSearch resets the whole search state', () => {
       store.onSearchInput('meaning');
       jasmine.clock().tick(300);
+      store.searchError.set('previous failure');
       store.clearSearch();
       expect(store.searchQuery()).toBe('');
       expect(store.searchHits()).toEqual([]);
+      expect(store.searchError()).toBeNull();
       expect(store.isSearching()).toBeFalse();
       expect(store.isSearchActive()).toBeFalse();
     });

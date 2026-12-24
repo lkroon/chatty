@@ -1,7 +1,7 @@
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { OpencodeClient } from './opencode-client';
-import { OpencodeUpstreamError } from './opencode-client.types';
+import { OpenrouterClient } from './openrouter-client';
+import { OpenrouterUpstreamError } from './openrouter-client.types';
 
 /** Starts a throwaway HTTP server and returns its base URL + a closer. */
 async function startFakeUpstream(
@@ -27,7 +27,7 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
-describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
+describe('OpenrouterClient (against a real fake-upstream HTTP server)', () => {
   it('streams delta chunks progressively as separate frames arrive, then a done chunk', async () => {
     // The upstream writes each frame only once the consumer has taken the
     // previous chunk, so the handshake — not a wall-clock gap — is what proves
@@ -51,13 +51,12 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
     });
 
     try {
-      const client = new OpencodeClient(fake.baseUrl, 'test-key');
+      const client = new OpenrouterClient(fake.baseUrl, 'test-key');
       const chunks: unknown[] = [];
       const drain = (async () => {
         for await (const chunk of client.streamChatCompletion({
           model: 'glm-5.3',
           messages: [{ role: 'user', content: 'hi' }],
-          sessionId: 'session-1',
         })) {
           chunks.push(chunk);
           consumed[chunks.length - 1]?.resolve();
@@ -104,12 +103,11 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
     });
 
     try {
-      const client = new OpencodeClient(fake.baseUrl, 'test-key');
+      const client = new OpenrouterClient(fake.baseUrl, 'test-key');
       const chunks: unknown[] = [];
       for await (const chunk of client.streamChatCompletion({
         model: 'glm-5.3',
         messages: [{ role: 'user', content: 'hi' }],
-        sessionId: 'session-1',
       })) {
         chunks.push(chunk);
       }
@@ -127,65 +125,63 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
     }
   });
 
-  it('maps a 429 upstream response to OpencodeUpstreamError with status 429', async () => {
+  it('maps a 429 upstream response to OpenrouterUpstreamError with status 429', async () => {
     const fake = await startFakeUpstream((req, res) => {
       res.writeHead(429, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'rate limited' }));
     });
 
     try {
-      const client = new OpencodeClient(fake.baseUrl, 'test-key');
+      const client = new OpenrouterClient(fake.baseUrl, 'test-key');
       let caught: unknown;
       try {
         for await (const chunk of client.streamChatCompletion({
           model: 'glm-5.3',
           messages: [{ role: 'user', content: 'hi' }],
-          sessionId: 'session-1',
         })) {
           expect(chunk).toBeDefined();
         }
       } catch (err) {
         caught = err;
       }
-      expect(caught).toBeInstanceOf(OpencodeUpstreamError);
+      expect(caught).toBeInstanceOf(OpenrouterUpstreamError);
       expect(
-        (caught as InstanceType<typeof OpencodeUpstreamError>).status,
+        (caught as InstanceType<typeof OpenrouterUpstreamError>).status,
       ).toBe(429);
     } finally {
       await fake.close();
     }
   });
 
-  it('maps a 500 upstream response to OpencodeUpstreamError with status 500', async () => {
+  it('maps a 500 upstream response to OpenrouterUpstreamError with status 500', async () => {
     const fake = await startFakeUpstream((req, res) => {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end('boom');
     });
 
     try {
-      const client = new OpencodeClient(fake.baseUrl, 'test-key');
+      const client = new OpenrouterClient(fake.baseUrl, 'test-key');
       let caught: unknown;
       try {
         for await (const chunk of client.streamChatCompletion({
           model: 'glm-5.3',
           messages: [{ role: 'user', content: 'hi' }],
-          sessionId: 'session-1',
         })) {
           expect(chunk).toBeDefined();
         }
       } catch (err) {
         caught = err;
       }
-      expect(caught).toBeInstanceOf(OpencodeUpstreamError);
+      expect(caught).toBeInstanceOf(OpenrouterUpstreamError);
       expect(
-        (caught as InstanceType<typeof OpencodeUpstreamError>).status,
+        (caught as InstanceType<typeof OpenrouterUpstreamError>).status,
       ).toBe(500);
     } finally {
       await fake.close();
     }
   });
 
-  it('sends the Authorization header and request body the plan documents', async () => {
+  it('sends the Authorization header and the request body the upstream documents', async () => {
     let capturedAuth: string | undefined;
     let capturedBody = '';
     const fake = await startFakeUpstream((req, res) => {
@@ -199,11 +195,10 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
     });
 
     try {
-      const client = new OpencodeClient(fake.baseUrl, 'secret-key');
+      const client = new OpenrouterClient(fake.baseUrl, 'secret-key');
       for await (const chunk of client.streamChatCompletion({
         model: 'glm-5.3',
         messages: [{ role: 'user', content: 'hi' }],
-        sessionId: 'session-1',
       })) {
         expect(chunk).toBeDefined();
       }
@@ -212,6 +207,7 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
         model: 'glm-5.3',
         messages: [{ role: 'user', content: 'hi' }],
         stream: true,
+        stream_options: { include_usage: true },
       });
     } finally {
       await fake.close();
@@ -232,7 +228,7 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
     });
 
     try {
-      const client = new OpencodeClient(fake.baseUrl, 'k');
+      const client = new OpenrouterClient(fake.baseUrl, 'k');
       const tools = [
         {
           type: 'function' as const,
@@ -246,7 +242,6 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
       for await (const chunk of client.streamChatCompletion({
         model: 'glm-5.3',
         messages: [{ role: 'user', content: 'hi' }],
-        sessionId: 'session-1',
         tools,
       })) {
         expect(chunk).toBeDefined();
@@ -254,7 +249,6 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
       for await (const chunk of client.streamChatCompletion({
         model: 'glm-5.3',
         messages: [{ role: 'user', content: 'hi' }],
-        sessionId: 'session-1',
       })) {
         expect(chunk).toBeDefined();
       }
@@ -352,12 +346,11 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
     });
 
     try {
-      const client = new OpencodeClient(fake.baseUrl, 'k');
+      const client = new OpenrouterClient(fake.baseUrl, 'k');
       const chunks: unknown[] = [];
       for await (const chunk of client.streamChatCompletion({
         model: 'glm-5.3',
         messages: [{ role: 'user', content: 'search hacker news' }],
-        sessionId: 'session-1',
       })) {
         chunks.push(chunk);
       }
@@ -403,12 +396,11 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
         res.end();
       });
       try {
-        const client = new OpencodeClient(fake.baseUrl, 'k');
+        const client = new OpenrouterClient(fake.baseUrl, 'k');
         const chunks: unknown[] = [];
         for await (const chunk of client.streamChatCompletion({
           model: 'glm-5.3',
           messages: [{ role: 'user', content: 'go' }],
-          sessionId: 'session-1',
         })) {
           chunks.push(chunk);
         }
@@ -611,12 +603,11 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
         res.end();
       });
       try {
-        const client = new OpencodeClient(fake.baseUrl, 'k');
+        const client = new OpenrouterClient(fake.baseUrl, 'k');
         const chunks: unknown[] = [];
         for await (const chunk of client.streamChatCompletion({
           model: 'glm-5.3',
           messages: [{ role: 'user', content: 'go' }],
-          sessionId: 'session-1',
         })) {
           chunks.push(chunk);
         }
@@ -643,12 +634,11 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
     });
 
     try {
-      const client = new OpencodeClient(fake.baseUrl, 'k');
+      const client = new OpenrouterClient(fake.baseUrl, 'k');
       const chunks: unknown[] = [];
       for await (const chunk of client.streamChatCompletion({
         model: 'glm-5.3',
         messages: [{ role: 'user', content: 'hi' }],
-        sessionId: 'session-1',
       })) {
         chunks.push(chunk);
       }
@@ -667,7 +657,7 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
     }
   });
 
-  it('captures a trailing cost frame that arrives after [DONE]', async () => {
+  it('captures the usage cost trailer that arrives after [DONE]', async () => {
     const fake = await startFakeUpstream((req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write(
@@ -675,17 +665,21 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
       );
       res.write(`data: ${JSON.stringify({ choices: [] })}\n\n`);
       res.write('data: [DONE]\n\n');
-      res.write(`data: ${JSON.stringify({ choices: [], cost: '0.0042' })}\n\n`);
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [],
+          usage: { prompt_tokens: 10, completion_tokens: 5, cost: 0.0042 },
+        })}\n\n`,
+      );
       res.end();
     });
 
     try {
-      const client = new OpencodeClient(fake.baseUrl, 'k');
+      const client = new OpenrouterClient(fake.baseUrl, 'k');
       const chunks: unknown[] = [];
       for await (const chunk of client.streamChatCompletion({
         model: 'glm-5.3',
         messages: [{ role: 'user', content: 'hi' }],
-        sessionId: 'session-1',
       })) {
         chunks.push(chunk);
       }
@@ -702,67 +696,150 @@ describe('OpencodeClient (against a real fake-upstream HTTP server)', () => {
     }
   });
 
-  it('sends the session id as x-opencode-session and keeps the upstream error body', async () => {
-    // The upstream rejects a completion with no session header (400
-    // MissingSessionID), so the header is part of the request contract, and
-    // its body is the only place the reason is stated.
-    let seenHeader: string | undefined;
+  it('still captures a legacy top-level cost field, for base-url swaps', async () => {
     const fake = await startFakeUpstream((req, res) => {
-      seenHeader = req.headers['x-opencode-session'] as string | undefined;
-      if (!seenHeader) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: { type: 'MissingSessionID' } }));
-        return;
-      }
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write(
         `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`,
       );
+      res.write('data: [DONE]\n\n');
+      res.write(`data: ${JSON.stringify({ choices: [], cost: '0.0042' })}\n\n`);
       res.end();
     });
 
     try {
-      const client = new OpencodeClient(fake.baseUrl, 'k');
+      const client = new OpenrouterClient(fake.baseUrl, 'k');
+      const chunks: unknown[] = [];
       for await (const chunk of client.streamChatCompletion({
         model: 'glm-5.3',
         messages: [{ role: 'user', content: 'hi' }],
-        sessionId: 'conversation-7',
       })) {
-        expect(chunk).toBeDefined();
+        chunks.push(chunk);
       }
-      expect(seenHeader).toBe('conversation-7');
+      expect(chunks).toEqual([
+        {
+          type: 'done',
+          finishReason: 'stop',
+          toolCalls: undefined,
+          cost: 0.0042,
+        },
+      ]);
     } finally {
       await fake.close();
     }
   });
 
-  it('carries the upstream error body on OpencodeUpstreamError', async () => {
-    const fake = await startFakeUpstream((_req, res) => {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: { type: 'MissingSessionID' } }));
+  it('yields reasoning chunks for delta.reasoning and the legacy reasoning_content shape', async () => {
+    const fake = await startFakeUpstream((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning: 'hmm' } }] })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          choices: [{ delta: { reasoning_content: 'hmm again' } }],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
     });
 
     try {
-      const client = new OpencodeClient(fake.baseUrl, 'k');
+      const client = new OpenrouterClient(fake.baseUrl, 'k');
+      const chunks: unknown[] = [];
+      for await (const chunk of client.streamChatCompletion({
+        model: 'glm-5.3',
+        messages: [{ role: 'user', content: 'hi' }],
+      })) {
+        chunks.push(chunk);
+      }
+      expect(chunks).toEqual([
+        { type: 'reasoning' },
+        { type: 'reasoning' },
+        {
+          type: 'done',
+          finishReason: 'stop',
+          toolCalls: undefined,
+          cost: null,
+        },
+      ]);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('ignores idle keep-alive comment frames between data frames', async () => {
+    // OpenRouter emits `: OPENROUTER PROCESSING` comments while a slow
+    // model is warming up. They carry no `data:` line and must neither be
+    // handed to the JSON parser nor break the stream framing.
+    const fake = await startFakeUpstream((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(': OPENROUTER PROCESSING\n\n');
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'hi' } }] })}\n\n`,
+      );
+      res.write(': OPENROUTER PROCESSING\n\n');
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`,
+      );
+      res.write('data: [DONE]\n\n');
+      res.end();
+    });
+
+    try {
+      const client = new OpenrouterClient(fake.baseUrl, 'k');
+      const chunks: unknown[] = [];
+      for await (const chunk of client.streamChatCompletion({
+        model: 'glm-5.3',
+        messages: [{ role: 'user', content: 'hi' }],
+      })) {
+        chunks.push(chunk);
+      }
+      expect(chunks).toEqual([
+        { type: 'delta', text: 'hi' },
+        {
+          type: 'done',
+          finishReason: 'stop',
+          toolCalls: undefined,
+          cost: null,
+        },
+      ]);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('carries the upstream error body on OpenrouterUpstreamError', async () => {
+    const fake = await startFakeUpstream((_req, res) => {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({ error: { code: 400, message: 'Invalid model id' } }),
+      );
+    });
+
+    try {
+      const client = new OpenrouterClient(fake.baseUrl, 'k');
       let caught: unknown;
       try {
         for await (const chunk of client.streamChatCompletion({
           model: 'glm-5.3',
           messages: [{ role: 'user', content: 'hi' }],
-          sessionId: 'conversation-7',
         })) {
           expect(chunk).toBeDefined();
         }
       } catch (err) {
         caught = err;
       }
-      expect(caught).toBeInstanceOf(OpencodeUpstreamError);
+      expect(caught).toBeInstanceOf(OpenrouterUpstreamError);
       expect(
-        (caught as InstanceType<typeof OpencodeUpstreamError>).status,
+        (caught as InstanceType<typeof OpenrouterUpstreamError>).status,
       ).toBe(400);
       expect(
-        (caught as InstanceType<typeof OpencodeUpstreamError>).body,
-      ).toContain('MissingSessionID');
+        (caught as InstanceType<typeof OpenrouterUpstreamError>).body,
+      ).toContain('Invalid model id');
     } finally {
       await fake.close();
     }

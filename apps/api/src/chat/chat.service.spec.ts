@@ -2,11 +2,11 @@ import type { ChatEvent, ChatRequest, ToolCallChip } from '@contracts/chat';
 import { ChatService } from './chat.service';
 import { ConversationStore } from './conversation-store';
 import {
-  OpencodeUpstreamError,
-  OpencodeChatCompletionParams,
-  OpencodeStreamChunk,
-} from '../opencode/opencode-client.types';
-import type { OpencodeService } from '../opencode/opencode.service';
+  OpenrouterUpstreamError,
+  OpenrouterChatCompletionParams,
+  OpenrouterStreamChunk,
+} from '../openrouter/openrouter-client.types';
+import type { OpenrouterService } from '../openrouter/openrouter.service';
 import {
   MAX_TOOL_FAILURES_PER_EXCHANGE,
   MAX_TOOL_ROUNDS,
@@ -73,14 +73,14 @@ class FakeUsageService {
   }
 }
 
-function fakeOpencodeService(
+function fakeOpenrouterService(
   generatorFn: (
-    params: OpencodeChatCompletionParams,
-  ) => AsyncGenerator<OpencodeStreamChunk>,
-): OpencodeService {
+    params: OpenrouterChatCompletionParams,
+  ) => AsyncGenerator<OpenrouterStreamChunk>,
+): OpenrouterService {
   return {
     streamChatCompletion: generatorFn,
-  } as unknown as OpencodeService;
+  } as unknown as OpenrouterService;
 }
 
 /** A no-op tool runtime — used by every test that doesn't exercise the tool loop (WEB_SEARCH_ENABLED unset). */
@@ -135,7 +135,7 @@ const body: ChatRequest = { model: 'glm-5.3', content: 'hello there' };
 
 function doneChunk(
   finishReason: string,
-  extra: Partial<Extract<OpencodeStreamChunk, { type: 'done' }>> = {},
+  extra: Partial<Extract<OpenrouterStreamChunk, { type: 'done' }>> = {},
 ) {
   return {
     type: 'done' as const,
@@ -163,7 +163,7 @@ describe('ChatService', () => {
     process.env = { ...originalEnv };
   });
 
-  it('calls usage.consume() before touching the conversation store or opencode', async () => {
+  it('calls usage.consume() before touching the conversation store or openrouter', async () => {
     const order: string[] = [];
     const conversationStore = new FakeConversationStore();
     const originalStart =
@@ -180,14 +180,14 @@ describe('ChatService', () => {
     };
 
     async function* stream() {
-      order.push('opencode.stream');
+      order.push('openrouter.stream');
       yield doneChunk('stop');
     }
 
     const service = new ChatService(
       conversationStore,
       usageService,
-      fakeOpencodeService(stream),
+      fakeOpenrouterService(stream),
       new NoopToolRuntime(),
       fakeTaskLists(),
     );
@@ -202,7 +202,7 @@ describe('ChatService', () => {
     expect(order).toEqual([
       'usage.consume',
       'startExchange',
-      'opencode.stream',
+      'openrouter.stream',
     ]);
   });
 
@@ -215,7 +215,7 @@ describe('ChatService', () => {
     const service = new ChatService(
       conversationStore,
       usageService,
-      fakeOpencodeService(stream),
+      fakeOpenrouterService(stream),
       new NoopToolRuntime(),
       fakeTaskLists(),
     );
@@ -244,7 +244,7 @@ describe('ChatService', () => {
     const service = new ChatService(
       conversationStore,
       usageService,
-      fakeOpencodeService(stream),
+      fakeOpenrouterService(stream),
       new NoopToolRuntime(),
       fakeTaskLists(),
     );
@@ -281,7 +281,7 @@ describe('ChatService', () => {
     const service = new ChatService(
       conversationStore,
       usageService,
-      fakeOpencodeService(stream),
+      fakeOpenrouterService(stream),
       new NoopToolRuntime(),
       fakeTaskLists(),
     );
@@ -316,15 +316,15 @@ describe('ChatService', () => {
   it('prepends a system message ahead of stored history, and (tools disabled) sends no tools param', async () => {
     const conversationStore = new FakeConversationStore();
     const usageService = new FakeUsageService();
-    let upstreamParams: OpencodeChatCompletionParams | undefined;
-    async function* stream(params: OpencodeChatCompletionParams) {
+    let upstreamParams: OpenrouterChatCompletionParams | undefined;
+    async function* stream(params: OpenrouterChatCompletionParams) {
       upstreamParams = params;
       yield doneChunk('stop');
     }
     await new ChatService(
       conversationStore,
       usageService,
-      fakeOpencodeService(stream),
+      fakeOpenrouterService(stream),
       new NoopToolRuntime(),
       fakeTaskLists(),
     ).run(
@@ -344,17 +344,17 @@ describe('ChatService', () => {
     );
   });
 
-  it('maps a 429 OpencodeUpstreamError to a RATE_LIMIT ChatEvent and finalizes with whatever streamed so far', async () => {
+  it('maps a 429 OpenrouterUpstreamError to a RATE_LIMIT ChatEvent and finalizes with whatever streamed so far', async () => {
     const conversationStore = new FakeConversationStore();
     const usageService = new FakeUsageService();
-    async function* stream(): AsyncGenerator<OpencodeStreamChunk> {
+    async function* stream(): AsyncGenerator<OpenrouterStreamChunk> {
       yield { type: 'delta', text: 'partial' };
-      throw new OpencodeUpstreamError(429, 'rate limited');
+      throw new OpenrouterUpstreamError(429, 'rate limited');
     }
     const service = new ChatService(
       conversationStore,
       usageService,
-      fakeOpencodeService(stream),
+      fakeOpenrouterService(stream),
       new NoopToolRuntime(),
       fakeTaskLists(),
     );
@@ -381,19 +381,19 @@ describe('ChatService', () => {
     ]);
   });
 
-  it('maps a 500 OpencodeUpstreamError to an UPSTREAM ChatEvent', async () => {
+  it('maps a 500 OpenrouterUpstreamError to an UPSTREAM ChatEvent', async () => {
     const conversationStore = new FakeConversationStore();
     const usageService = new FakeUsageService();
-    function stream(): AsyncGenerator<OpencodeStreamChunk> {
+    function stream(): AsyncGenerator<OpenrouterStreamChunk> {
       return (async function* () {
         yield* [];
-        throw new OpencodeUpstreamError(503, 'unavailable');
+        throw new OpenrouterUpstreamError(503, 'unavailable');
       })();
     }
     const service = new ChatService(
       conversationStore,
       usageService,
-      fakeOpencodeService(stream),
+      fakeOpenrouterService(stream),
       new NoopToolRuntime(),
       fakeTaskLists(),
     );
@@ -411,19 +411,19 @@ describe('ChatService', () => {
     ]);
   });
 
-  it('maps a non-2xx, non-429/5xx OpencodeUpstreamError to UPSTREAM with the status in the message', async () => {
+  it('maps a non-2xx, non-429/5xx OpenrouterUpstreamError to UPSTREAM with the status in the message', async () => {
     const conversationStore = new FakeConversationStore();
     const usageService = new FakeUsageService();
-    function stream(): AsyncGenerator<OpencodeStreamChunk> {
+    function stream(): AsyncGenerator<OpenrouterStreamChunk> {
       return (async function* () {
         yield* [];
-        throw new OpencodeUpstreamError(404, 'not found');
+        throw new OpenrouterUpstreamError(404, 'not found');
       })();
     }
     const service = new ChatService(
       conversationStore,
       usageService,
-      fakeOpencodeService(stream),
+      fakeOpenrouterService(stream),
       new NoopToolRuntime(),
       fakeTaskLists(),
     );
@@ -449,7 +449,7 @@ describe('ChatService', () => {
     const usageService = new FakeUsageService();
     const abortController = new AbortController();
 
-    async function* stream(): AsyncGenerator<OpencodeStreamChunk> {
+    async function* stream(): AsyncGenerator<OpenrouterStreamChunk> {
       yield { type: 'delta', text: 'Hel' };
       abortController.abort();
       // Mirrors what a real fetch() reader.read() does once its signal
@@ -462,7 +462,7 @@ describe('ChatService', () => {
     const service = new ChatService(
       conversationStore,
       usageService,
-      fakeOpencodeService(stream),
+      fakeOpenrouterService(stream),
       new NoopToolRuntime(),
       fakeTaskLists(),
     );
@@ -493,7 +493,7 @@ describe('ChatService', () => {
     const usageService = new FakeUsageService();
     const abortController = new AbortController();
 
-    async function* stream(): AsyncGenerator<OpencodeStreamChunk> {
+    async function* stream(): AsyncGenerator<OpenrouterStreamChunk> {
       yield { type: 'delta', text: 'Hel' };
       abortController.abort();
       yield { type: 'delta', text: 'lo (should not be emitted)' };
@@ -503,7 +503,7 @@ describe('ChatService', () => {
     const service = new ChatService(
       conversationStore,
       usageService,
-      fakeOpencodeService(stream),
+      fakeOpenrouterService(stream),
       new NoopToolRuntime(),
       fakeTaskLists(),
     );
@@ -532,7 +532,6 @@ describe('ChatService', () => {
   describe('tool loop (Wave 1.5, WEB_SEARCH_ENABLED=true)', () => {
     beforeEach(() => {
       process.env.WEB_SEARCH_ENABLED = 'true';
-      process.env.TOOL_CAPABLE_MODELS = 'glm-5.3';
     });
 
     it('a fake upstream that requests one tool call then answers produces tool(running) -> tool(done) -> deltas -> one done, and exactly two upstream calls', async () => {
@@ -554,8 +553,8 @@ describe('ChatService', () => {
       let seenToolsOnFirstCall: unknown;
       let seenToolsOnSecondCall: unknown;
       async function* stream(
-        params: OpencodeChatCompletionParams,
-      ): AsyncGenerator<OpencodeStreamChunk> {
+        params: OpenrouterChatCompletionParams,
+      ): AsyncGenerator<OpenrouterStreamChunk> {
         calls += 1;
         if (calls === 1) {
           seenToolsOnFirstCall = params.tools;
@@ -579,7 +578,7 @@ describe('ChatService', () => {
       const service = new ChatService(
         conversationStore,
         usageService,
-        fakeOpencodeService(stream),
+        fakeOpenrouterService(stream),
         toolRuntime,
         fakeTaskLists(),
       );
@@ -669,8 +668,8 @@ describe('ChatService', () => {
       let calls = 0;
       const toolsSeenPerCall: unknown[] = [];
       async function* stream(
-        params: OpencodeChatCompletionParams,
-      ): AsyncGenerator<OpencodeStreamChunk> {
+        params: OpenrouterChatCompletionParams,
+      ): AsyncGenerator<OpenrouterStreamChunk> {
         calls += 1;
         toolsSeenPerCall.push(params.tools);
         yield doneChunk('tool_calls', {
@@ -687,7 +686,7 @@ describe('ChatService', () => {
       const service = new ChatService(
         conversationStore,
         usageService,
-        fakeOpencodeService(stream),
+        fakeOpenrouterService(stream),
         toolRuntime,
         fakeTaskLists(),
       );
@@ -734,8 +733,8 @@ describe('ChatService', () => {
       let calls = 0;
       const toolsSeenPerCall: unknown[] = [];
       async function* stream(
-        params: OpencodeChatCompletionParams,
-      ): AsyncGenerator<OpencodeStreamChunk> {
+        params: OpenrouterChatCompletionParams,
+      ): AsyncGenerator<OpenrouterStreamChunk> {
         calls += 1;
         toolsSeenPerCall.push(params.tools);
         yield doneChunk('tool_calls', {
@@ -752,7 +751,7 @@ describe('ChatService', () => {
       const service = new ChatService(
         conversationStore,
         usageService,
-        fakeOpencodeService(stream),
+        fakeOpenrouterService(stream),
         toolRuntime,
         fakeTaskLists(),
       );
@@ -786,7 +785,7 @@ describe('ChatService', () => {
       ];
 
       let calls = 0;
-      async function* stream(): AsyncGenerator<OpencodeStreamChunk> {
+      async function* stream(): AsyncGenerator<OpenrouterStreamChunk> {
         calls += 1;
         if (calls === 1) {
           // An upstream that omits ids used to collapse both calls onto
@@ -814,7 +813,7 @@ describe('ChatService', () => {
       const service = new ChatService(
         conversationStore,
         usageService,
-        fakeOpencodeService(stream),
+        fakeOpenrouterService(stream),
         toolRuntime,
         fakeTaskLists(),
       );
@@ -844,7 +843,7 @@ describe('ChatService', () => {
       ];
 
       let calls = 0;
-      async function* stream(): AsyncGenerator<OpencodeStreamChunk> {
+      async function* stream(): AsyncGenerator<OpenrouterStreamChunk> {
         calls += 1;
         if (calls === 1) {
           yield doneChunk('tool_calls', {
@@ -864,7 +863,7 @@ describe('ChatService', () => {
       const service = new ChatService(
         conversationStore,
         usageService,
-        fakeOpencodeService(stream),
+        fakeOpenrouterService(stream),
         toolRuntime,
         fakeTaskLists(),
       );
@@ -902,7 +901,7 @@ describe('ChatService', () => {
         },
       };
 
-      async function* stream(): AsyncGenerator<OpencodeStreamChunk> {
+      async function* stream(): AsyncGenerator<OpenrouterStreamChunk> {
         yield { type: 'delta', text: 'partial' };
         yield doneChunk('tool_calls', {
           toolCalls: [
@@ -914,7 +913,7 @@ describe('ChatService', () => {
       const service = new ChatService(
         conversationStore,
         usageService,
-        fakeOpencodeService(stream),
+        fakeOpenrouterService(stream),
         toolRuntime,
         fakeTaskLists(),
       );
@@ -946,16 +945,17 @@ describe('ChatService', () => {
       );
     });
 
-    it('a model not in TOOL_CAPABLE_MODELS streams normally with no tools param and no chips', async () => {
-      process.env.TOOL_CAPABLE_MODELS = 'some-other-model';
+    it('offers tools to any model when web search is enabled', async () => {
       const conversationStore = new FakeConversationStore();
       const usageService = new FakeUsageService();
       const toolRuntime = new FakeToolRuntime();
+      const definitions = [...TOOL_DEFINITIONS, ...PROPOSAL_TOOL_DEFINITIONS];
+      toolRuntime.toolDefinitions = definitions;
 
       let seenTools: unknown = 'unset';
       async function* stream(
-        params: OpencodeChatCompletionParams,
-      ): AsyncGenerator<OpencodeStreamChunk> {
+        params: OpenrouterChatCompletionParams,
+      ): AsyncGenerator<OpenrouterStreamChunk> {
         seenTools = params.tools;
         yield { type: 'delta', text: 'hi' };
         yield doneChunk('stop');
@@ -964,19 +964,19 @@ describe('ChatService', () => {
       const service = new ChatService(
         conversationStore,
         usageService,
-        fakeOpencodeService(stream),
+        fakeOpenrouterService(stream),
         toolRuntime,
         fakeTaskLists(),
       );
       const events: ChatEvent[] = [];
       await service.run(
         'acct-1',
-        body,
+        { ...body, model: 'mistralai/mistral-5-flash' },
         (e) => events.push(e),
         new AbortController().signal,
       );
 
-      expect(seenTools).toBeUndefined();
+      expect(seenTools).toEqual(definitions);
       expect(events.some((e) => e.type === 'tool')).toBe(false);
       expect(toolRuntime.executeCalls).toEqual([]);
     });
@@ -984,7 +984,7 @@ describe('ChatService', () => {
     it('tells the tool runtime which account, conversation and message it is running for', async () => {
       const toolRuntime = new FakeToolRuntime();
       let calls = 0;
-      async function* stream(): AsyncGenerator<OpencodeStreamChunk> {
+      async function* stream(): AsyncGenerator<OpenrouterStreamChunk> {
         calls += 1;
         if (calls === 1) {
           yield doneChunk('tool_calls', {
@@ -1000,7 +1000,7 @@ describe('ChatService', () => {
       const service = new ChatService(
         new FakeConversationStore(),
         new FakeUsageService(),
-        fakeOpencodeService(stream),
+        fakeOpenrouterService(stream),
         toolRuntime,
         fakeTaskLists(),
       );
@@ -1049,7 +1049,7 @@ describe('ChatService', () => {
       ];
 
       let calls = 0;
-      async function* stream(): AsyncGenerator<OpencodeStreamChunk> {
+      async function* stream(): AsyncGenerator<OpenrouterStreamChunk> {
         calls += 1;
         if (calls === 1) {
           yield doneChunk('tool_calls', {
@@ -1069,7 +1069,7 @@ describe('ChatService', () => {
       const service = new ChatService(
         conversationStore,
         new FakeUsageService(),
-        fakeOpencodeService(stream),
+        fakeOpenrouterService(stream),
         toolRuntime,
         fakeTaskLists(),
       );
@@ -1115,15 +1115,15 @@ describe('ChatService', () => {
         toolRuntime.toolDefinitions = definitions;
         let seen = '';
         async function* stream(
-          params: OpencodeChatCompletionParams,
-        ): AsyncGenerator<OpencodeStreamChunk> {
+          params: OpenrouterChatCompletionParams,
+        ): AsyncGenerator<OpenrouterStreamChunk> {
           seen = String(params.messages[0].content);
           yield doneChunk('stop');
         }
         const service = new ChatService(
           new FakeConversationStore(),
           new FakeUsageService(),
-          fakeOpencodeService(stream),
+          fakeOpenrouterService(stream),
           toolRuntime,
           fakeTaskLists(),
         );
@@ -1161,15 +1161,15 @@ describe('ChatService', () => {
         toolRuntime.toolDefinitions = definitions;
         let seen = '';
         async function* stream(
-          params: OpencodeChatCompletionParams,
-        ): AsyncGenerator<OpencodeStreamChunk> {
+          params: OpenrouterChatCompletionParams,
+        ): AsyncGenerator<OpenrouterStreamChunk> {
           seen = String(params.messages[0].content);
           yield doneChunk('stop');
         }
         await new ChatService(
           new FakeConversationStore(),
           new FakeUsageService(),
-          fakeOpencodeService(stream),
+          fakeOpenrouterService(stream),
           toolRuntime,
           taskLists,
         ).run('7', body, () => undefined, new AbortController().signal);
@@ -1196,15 +1196,15 @@ describe('ChatService', () => {
       toolRuntime.toolDefinitions = [...TOOL_DEFINITIONS, ...PROPOSAL_TOOL_DEFINITIONS];
       let seen = '';
       async function* stream(
-        params: OpencodeChatCompletionParams,
-      ): AsyncGenerator<OpencodeStreamChunk> {
+        params: OpenrouterChatCompletionParams,
+      ): AsyncGenerator<OpenrouterStreamChunk> {
         seen = String(params.messages[0].content);
         yield doneChunk('stop');
       }
       await new ChatService(
         new FakeConversationStore(),
         new FakeUsageService(),
-        fakeOpencodeService(stream),
+        fakeOpenrouterService(stream),
         toolRuntime,
         fakeTaskLists(),
       ).run('7', body, () => undefined, new AbortController().signal);

@@ -1,7 +1,7 @@
 # Chatty
 
 A bare-bones, single-user (plus allowlist) chat web app that proxies prompts
-to the OpenCode Go subscription. NestJS backend, Angular frontend, installed
+to OpenRouter. NestJS backend, Angular frontend, installed
 on iOS as a home-screen web app.
 
 - **Backend:** NestJS 11 (Express adapter), `apps/api`
@@ -30,7 +30,7 @@ Five commands, Postgres in Docker, everything else on the host:
 
 ```sh
 git clone <repo-url> && cd chatty
-cp .env.example .env   # fill in OPENCODE_API_KEY, GOOGLE_CLIENT_ID/SECRET, SESSION_SECRET
+cp .env.example .env   # fill in OPENROUTER_API_KEY, GOOGLE_CLIENT_ID/SECRET, SESSION_SECRET
 npm install
 docker compose -f docker-compose.dev.yml up -d \
   && DATABASE_URL=postgresql://app:app@localhost:5432/appdb \

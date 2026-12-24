@@ -1,6 +1,7 @@
 /**
  * One result of `GET /api/search?q=` — a message that matched the query
- * semantically, in descending score order.
+ * literally or semantically. Literal case-insensitive matches come first,
+ * followed by cosine-distance ordering within the exact and semantic groups.
  */
 export interface SearchHit {
   conversationId: string;

@@ -80,10 +80,10 @@ describe('ModelPicker', () => {
     // picker displayed a model nobody had selected.
     setup([
       { id: 'deepseek-v4-pro', label: 'deepseek-v4-pro', family: 'x' },
-      { id: 'glm-5.3-flash', label: 'glm-5.3-flash', family: 'x' },
+      { id: 'z-ai/glm-5.3-flash', label: 'z-ai/glm-5.3-flash', family: 'x' },
     ]);
     const select: HTMLSelectElement = fixture.nativeElement.querySelector('select')!;
-    expect(select.value).toBe('glm-5.3-flash');
+    expect(select.value).toBe('z-ai/glm-5.3-flash');
   });
 
   it('draws the selected label itself, so the top bar sets its own type size', () => {
@@ -91,11 +91,11 @@ describe('ModelPicker', () => {
     // focus, so the size the user actually reads has to come from elsewhere.
     setup([
       { id: 'deepseek-v4-pro', label: 'deepseek-v4-pro', family: 'x' },
-      { id: 'glm-5.3-flash', label: 'glm-5.3-flash', family: 'x' },
+      { id: 'z-ai/glm-5.3-flash', label: 'z-ai/glm-5.3-flash', family: 'x' },
     ]);
     const el: HTMLElement = fixture.nativeElement;
     const value = el.querySelector('.model-picker__value') as HTMLElement;
-    expect(value.textContent?.trim()).toBe('glm-5.3-flash');
+    expect(value.textContent?.trim()).toBe('z-ai/glm-5.3-flash');
 
     const select: HTMLSelectElement = el.querySelector('select')!;
     select.value = 'deepseek-v4-pro';

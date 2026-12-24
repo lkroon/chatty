@@ -1,11 +1,11 @@
 import type { ProposalCard } from '@contracts/proposal';
 import { BriefingService, todayInZone } from './briefing.service';
 import { NotConnectedError } from '../google/errors';
-import type { OpencodeStreamChunk } from '../opencode/opencode-client.types';
+import type { OpenrouterStreamChunk } from '../openrouter/openrouter-client.types';
 
 function stream(
-  chunks: OpencodeStreamChunk[],
-): AsyncGenerator<OpencodeStreamChunk> {
+  chunks: OpenrouterStreamChunk[],
+): AsyncGenerator<OpenrouterStreamChunk> {
   return (async function* () {
     for (const chunk of chunks) {
       yield chunk;
@@ -40,7 +40,7 @@ class FakeProposals {
 
 describe('BriefingService', () => {
   let tokens: { getAccessToken: jest.Mock };
-  let opencode: { streamChatCompletion: jest.Mock };
+  let openrouter: { streamChatCompletion: jest.Mock };
   let calendar: jest.Mock;
   let gmail: jest.Mock;
   let tasksFetcher: jest.Mock;
@@ -56,13 +56,13 @@ describe('BriefingService', () => {
   beforeEach(() => {
     process.env.BRIEFING_TIMEZONE = 'Europe/Amsterdam';
     tokens = { getAccessToken: jest.fn().mockResolvedValue('at') };
-    opencode = {
+    openrouter = {
       streamChatCompletion: jest.fn(() =>
         stream([
           { type: 'delta', text: 'Busy ' },
           { type: 'delta', text: 'morning.' },
           { type: 'done', finishReason: 'stop', toolCalls: [], cost: null },
-        ] as OpencodeStreamChunk[]),
+        ] as OpenrouterStreamChunk[]),
       ),
     };
     calendar = jest.fn().mockResolvedValue([
@@ -110,7 +110,7 @@ describe('BriefingService', () => {
     };
     service = new BriefingService(
       tokens as never,
-      opencode as never,
+      openrouter as never,
       calendar,
       gmail,
       tasksFetcher,
@@ -140,7 +140,7 @@ describe('BriefingService', () => {
 
   it('leaves what was finished out of the summarization payload', async () => {
     await service.build(1, 'glm-5.3-flash');
-    const [{ messages }] = opencode.streamChatCompletion.mock.calls[0];
+    const [{ messages }] = openrouter.streamChatCompletion.mock.calls[0];
     // The summary is about what is left to do, not what already is.
     expect(messages[1].content as string).not.toContain('Pay invoice');
   });
@@ -178,7 +178,7 @@ describe('BriefingService', () => {
       items: [expect.objectContaining({ id: 'e1' }), expect.objectContaining({ id: 'e2' })],
     });
     // ...but only today's reaches the model.
-    const [{ messages }] = opencode.streamChatCompletion.mock.calls[0];
+    const [{ messages }] = openrouter.streamChatCompletion.mock.calls[0];
     const payload = messages[1].content as string;
     expect(payload).toContain('Standup');
     expect(payload).not.toContain('Flight to Oslo');
@@ -200,13 +200,13 @@ describe('BriefingService', () => {
 
   it('never offers tools on the summarization call', async () => {
     await service.build(1, 'glm-5.3-flash');
-    const params = opencode.streamChatCompletion.mock.calls[0][0];
+    const params = openrouter.streamChatCompletion.mock.calls[0][0];
     expect(params.tools).toBeUndefined();
   });
 
   it('frames the fetched data as untrusted in the prompt', async () => {
     await service.build(1, 'glm-5.3-flash');
-    const params = opencode.streamChatCompletion.mock.calls[0][0];
+    const params = openrouter.streamChatCompletion.mock.calls[0][0];
     const userMessage = params.messages.find(
       (m: { role: string }) => m.role === 'user',
     );
@@ -218,7 +218,7 @@ describe('BriefingService', () => {
     const briefing = await service.build(1, 'glm-5.3-flash');
     expect(briefing.calendar).toEqual({ status: 'not_connected' });
     expect(briefing.mail).toEqual({ status: 'not_connected' });
-    expect(opencode.streamChatCompletion).not.toHaveBeenCalled();
+    expect(openrouter.streamChatCompletion).not.toHaveBeenCalled();
     expect(briefing.summary).toBe('');
   });
 
@@ -233,7 +233,7 @@ describe('BriefingService', () => {
   });
 
   it('still returns the sections when summarization fails', async () => {
-    opencode.streamChatCompletion.mockImplementation(() => {
+    openrouter.streamChatCompletion.mockImplementation(() => {
       throw new Error('upstream down');
     });
     const briefing = await service.build(1, 'glm-5.3-flash');
@@ -246,7 +246,7 @@ describe('BriefingService', () => {
     gmail.mockResolvedValue({ items: [], hasMore: false });
     tasksFetcher.mockResolvedValue([]);
     const briefing = await service.build(1, 'glm-5.3-flash');
-    expect(opencode.streamChatCompletion).not.toHaveBeenCalled();
+    expect(openrouter.streamChatCompletion).not.toHaveBeenCalled();
     expect(briefing.summary).toBe('');
   });
 
@@ -273,7 +273,7 @@ describe('BriefingService', () => {
     proposals.cards = [pendingCard('p1')];
     await service.build(7, 'model-x');
     expect(
-      JSON.stringify(opencode.streamChatCompletion.mock.calls[0][0]),
+      JSON.stringify(openrouter.streamChatCompletion.mock.calls[0][0]),
     ).not.toContain('p1');
   });
 
@@ -286,7 +286,7 @@ describe('BriefingService', () => {
     });
     expect(items.mail.status).toBe('ok');
     expect(items.mailHasMore).toBe(false);
-    expect(opencode.streamChatCompletion).not.toHaveBeenCalled();
+    expect(openrouter.streamChatCompletion).not.toHaveBeenCalled();
     expect(items).not.toHaveProperty('summary');
   });
 
@@ -316,16 +316,10 @@ describe('BriefingService', () => {
 
   it('puts tasks in the summarization payload', async () => {
     await service.build(1, 'glm-5.3-flash');
-    const params = opencode.streamChatCompletion.mock.calls[0][0];
+    const params = openrouter.streamChatCompletion.mock.calls[0][0];
     const userMessage = params.messages.find(
       (m: { role: string }) => m.role === 'user',
     );
     expect(userMessage.content).toContain('Renew passport');
-  });
-
-  it('scopes the upstream session to the day', async () => {
-    await service.build(7, 'glm-5.3-flash');
-    const params = opencode.streamChatCompletion.mock.calls[0][0];
-    expect(params.sessionId).toMatch(/^briefing-7-\d{4}-\d{2}-\d{2}$/);
   });
 });

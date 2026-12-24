@@ -26,16 +26,19 @@ import { ChatStore } from '../core/chat-store';
       />
       <ul>
         @if (store.isSearchActive()) {
-          @for (hit of store.searchHits(); track hit.messageId) {
-            <li class="hit">
-              <button type="button" class="title" (click)="onSelectHit(hit.conversationId)">
-                <span class="hit-title">{{ hit.conversationTitle }}</span>
-                <span class="hit-snippet">{{ hit.snippet }}</span>
-                <span class="hit-score">{{ formatScore(hit.score) }}</span>
-              </button>
-            </li>
-          } @empty {
-            <li class="empty">{{ store.isSearching() ? 'Searching…' : 'No matching messages.' }}</li>
+          @if (store.searchError(); as searchError) {
+            <li class="empty">{{ searchError }}</li>
+          } @else {
+            @for (hit of store.searchHits(); track hit.messageId) {
+              <li class="hit">
+                <button type="button" class="title" (click)="onSelectHit(hit.conversationId)">
+                  <span class="hit-title">{{ hit.conversationTitle }}</span>
+                  <span class="hit-snippet">{{ hit.snippet }}</span>
+                </button>
+              </li>
+            } @empty {
+              <li class="empty">{{ store.isSearching() ? 'Searching…' : 'No matching messages.' }}</li>
+            }
           }
         } @else {
           @for (c of store.conversations(); track c.id) {
@@ -106,7 +109,7 @@ import { ChatStore } from '../core/chat-store';
 
     .search {
       font-family: var(--font-ui);
-      font-size: 0.82rem;
+      font-size: 16px;
       padding: 0.55em 0.9em;
       border-radius: var(--oc-r);
       border: 1px solid var(--oc-accent-soft);
@@ -183,12 +186,6 @@ import { ChatStore } from '../core/chat-store';
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-    }
-
-    .hit-score {
-      font-size: 0.7rem;
-      opacity: 0.6;
-      text-align: right;
     }
 
     .title {
@@ -273,11 +270,6 @@ export class ConversationList implements AfterViewInit, OnDestroy {
 
   protected onSearchInput(event: Event): void {
     this.store.onSearchInput((event.target as HTMLInputElement).value);
-  }
-
-  /** "94%" — enough to rank visually, without implying real percentages. */
-  protected formatScore(score: number): string {
-    return `${Math.max(0, Math.min(1, score) * 100).toFixed(0)}%`;
   }
 
   protected onDelete(event: Event, id: string): void {

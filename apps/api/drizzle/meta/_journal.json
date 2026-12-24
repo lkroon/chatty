@@ -50,6 +50,20 @@
       "when": 1793059200000,
       "tag": "0006_message_embeddings",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1793116800000,
+      "tag": "0007_embedding_backfill_state",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1793203200000,
+      "tag": "0008_embedding_backfill_metadata",
+      "breakpoints": true
     }
   ]
 }

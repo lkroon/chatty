@@ -8,7 +8,7 @@ import {
   startTestPostgres,
   TestPostgres,
 } from '../db/test-postgres';
-import { keywordEmbedder, oneHot } from '../embeddings/fake-embedder';
+import { EMBEDDING_DIMENSIONS, keywordEmbedder, oneHot } from '../embeddings/fake-embedder';
 import type { Embedder } from '../embeddings/embeddings.service';
 import { toVectorLiteral } from '../search/vector-literal';
 import { ConversationsService } from './conversations.service';
@@ -706,6 +706,7 @@ describeIfDocker('ConversationsService (integration)', () => {
     const failing: Embedder = {
       enabled: true,
       model: 'failing-model',
+      dimensions: EMBEDDING_DIMENSIONS,
       embedText: () => Promise.reject(new Error('provider down')),
       embedTexts: () => Promise.reject(new Error('provider down')),
     };

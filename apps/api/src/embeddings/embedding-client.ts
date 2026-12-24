@@ -57,24 +57,32 @@ export class EmbeddingClient {
       throw new EmbeddingUpstreamError(response.status, body);
     }
 
-    let parsed: EmbeddingResponse;
+    let parsed: unknown;
     try {
-      parsed = JSON.parse(body) as EmbeddingResponse;
+      parsed = JSON.parse(body) as unknown;
     } catch {
       throw new Error('embedding provider returned invalid JSON');
     }
 
-    const vectors = parsed.data?.map((entry) => entry.embedding);
+    const data =
+      typeof parsed === 'object' && parsed !== null
+        ? (parsed as { data?: unknown }).data
+        : undefined;
     if (
-      !Array.isArray(vectors) ||
-      vectors.length !== request.input.length ||
-      vectors.some((vector) => !Array.isArray(vector))
+      !Array.isArray(data) ||
+      data.length !== request.input.length ||
+      data.some(
+        (entry) =>
+          typeof entry !== 'object' ||
+          entry === null ||
+          !Array.isArray((entry as { embedding?: unknown }).embedding),
+      )
     ) {
       // One vector per input text, in input order — anything else is a
       // provider contract break, and silently misaligned rows would be
       // far worse than a failed batch.
       throw new Error('embedding provider returned a mismatched response');
     }
-    return vectors;
+    return data.map((entry) => (entry as { embedding: number[] }).embedding);
   }
 }

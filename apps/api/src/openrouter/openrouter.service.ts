@@ -1,33 +1,42 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import type { Model } from '@contracts/model';
 import { parseModelsCsv } from '@contracts/model';
-import { OpencodeClient } from './opencode-client';
+import { OpenrouterClient } from './openrouter-client';
 import {
-  OpencodeChatCompletionParams,
-  OpencodeStreamChunk,
-} from './opencode-client.types';
+  OpenrouterChatCompletionParams,
+  OpenrouterStreamChunk,
+} from './openrouter-client.types';
 
 /**
- * Wraps OpencodeClient with the two pieces of state the rest of the app
+ * Wraps OpenrouterClient with the two pieces of state the rest of the app
  * needs: env-var configuration, and the boot-time model list cache for
  * GET /api/models.
  */
 @Injectable()
-export class OpencodeService implements OnModuleInit {
-  private readonly logger = new Logger(OpencodeService.name);
-  private readonly client: OpencodeClient;
+export class OpenrouterService implements OnModuleInit {
+  private readonly logger = new Logger(OpenrouterService.name);
+  private readonly client: OpenrouterClient;
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private cachedModels: Model[] = [];
 
   constructor() {
-    this.baseUrl = process.env.OPENCODE_BASE_URL ?? '';
-    this.apiKey = process.env.OPENCODE_API_KEY ?? '';
-    this.client = new OpencodeClient(this.baseUrl, this.apiKey);
+    this.baseUrl =
+      process.env.OPENROUTER_BASE_URL ?? 'https://openrouter.ai/api/v1';
+    this.apiKey = process.env.OPENROUTER_API_KEY ?? '';
+    this.client = new OpenrouterClient(this.baseUrl, this.apiKey);
   }
 
   async onModuleInit(): Promise<void> {
+    if (!this.apiKey) {
+      throw new Error('OPENROUTER_API_KEY is required');
+    }
     this.cachedModels = await this.fetchModels();
+    if (this.cachedModels.length === 0) {
+      throw new Error(
+        'No OpenRouter models available from upstream or OPENROUTER_MODELS',
+      );
+    }
   }
 
   /** Cached at boot, never refreshed (restart-only) — see class doc. */
@@ -36,8 +45,8 @@ export class OpencodeService implements OnModuleInit {
   }
 
   streamChatCompletion(
-    params: OpencodeChatCompletionParams,
-  ): AsyncGenerator<OpencodeStreamChunk> {
+    params: OpenrouterChatCompletionParams,
+  ): AsyncGenerator<OpenrouterStreamChunk> {
     return this.client.streamChatCompletion(params);
   }
 
@@ -47,21 +56,21 @@ export class OpencodeService implements OnModuleInit {
         headers: { Authorization: `Bearer ${this.apiKey}` },
       });
       if (!response.ok) {
-        throw new Error(`OpenCode /models responded ${response.status}`);
+        throw new Error(`OpenRouter /models responded ${response.status}`);
       }
       const body: unknown = await response.json();
-      const models = OpencodeService.parseModelsResponse(body);
+      const models = OpenrouterService.parseModelsResponse(body);
       if (models.length === 0) {
-        throw new Error('OpenCode /models returned no model ids');
+        throw new Error('OpenRouter /models returned no model ids');
       }
       return models;
     } catch (err) {
-      // Boot fetch failure -> fall back to the static OPENCODE_MODELS csv
+      // Boot fetch failure -> fall back to the static OPENROUTER_MODELS csv
       // per the plan.
       this.logger.warn(
-        `Falling back to OPENCODE_MODELS csv: failed to fetch ${this.baseUrl}/models at boot (${(err as Error)?.message ?? err})`,
+        `Falling back to OPENROUTER_MODELS csv: failed to fetch ${this.baseUrl}/models at boot (${(err as Error)?.message ?? err})`,
       );
-      return parseModelsCsv(process.env.OPENCODE_MODELS).map((id) => ({
+      return parseModelsCsv(process.env.OPENROUTER_MODELS).map((id) => ({
         id,
         label: id,
         family: id,
@@ -70,11 +79,10 @@ export class OpencodeService implements OnModuleInit {
   }
 
   /**
-   * OpenAI-compatible `GET /models` response `{ data: [{ id, owned_by? }] }`
-   * — confirmed against the live API on 2026-09-02 (see the Wave 1.5 plan).
-   * `label` defaults to `id` per the plan (no hardcoded id -> label map);
-   * `family` isn't specified by the plan, so it falls back the same way,
-   * preferring `owned_by` if the upstream happens to send one.
+   * OpenAI-compatible `GET /models` response `{ data: [{ id, owned_by? }] }`.
+   * `label` defaults to `id` (no hardcoded id -> label map); `family` falls
+   * back the same way, preferring `owned_by` (OpenRouter sends the provider
+   * slug, e.g. `z-ai`) if the upstream happens to send one.
    */
   private static parseModelsResponse(body: unknown): Model[] {
     const data = (body as { data?: unknown[] })?.data;

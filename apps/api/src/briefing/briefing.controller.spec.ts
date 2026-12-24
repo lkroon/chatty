@@ -31,10 +31,10 @@ describe('BriefingController', () => {
     expect(service.build).toHaveBeenCalledWith(42, expect.any(String));
   });
 
-  it('defaults to glm-5.3-flash', async () => {
+  it('defaults to z-ai/glm-5.3-flash', async () => {
     service.build.mockResolvedValue({});
     await controller.get(fakeRequest({ accountId: '1' }));
-    expect(service.build).toHaveBeenCalledWith(1, 'glm-5.3-flash');
+    expect(service.build).toHaveBeenCalledWith(1, 'z-ai/glm-5.3-flash');
   });
 
   it('honours BRIEFING_MODEL when set', async () => {

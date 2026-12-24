@@ -2,7 +2,7 @@
  * A chat model exposed by `GET /api/models`.
  *
  * `label` and `family` are resolved at runtime by the api (workstream A)
- * from the live OpenCode upstream model list, falling back to id-as-label
+ * from the live OpenRouter upstream model list, falling back to id-as-label
  * when the upstream doesn't supply one. This package intentionally does
  * NOT ship a hardcoded id -> label/family map.
  */
@@ -11,18 +11,18 @@ export interface Model {
   label: string;
   family: string;
   /**
-   * Wave 1.5: true when this model may currently receive the `web_search`/
-   * `web_fetch` tools (WEB_SEARCH_ENABLED and the id is in
-   * TOOL_CAPABLE_MODELS). Absent/false everywhere tools are off — never a
-   * per-model capability claim independent of the current server config.
+   * Wave 1.5: true when tools may currently be offered (WEB_SEARCH_ENABLED).
+   * Absent/false when tools are off — not a per-model capability claim about
+   * the upstream model.
    */
   toolCapable?: boolean;
 }
 
 /**
- * Parses the `OPENCODE_MODELS` env var: a comma-separated list of bare
- * model ids, e.g. `"glm-5.3,qwen-3.5"`. Whitespace around ids is trimmed
- * and empty entries (from a blank var, trailing commas, etc.) are dropped.
+ * Parses the `OPENROUTER_MODELS` env var: a comma-separated list of
+ * OpenRouter model ids, e.g. `"z-ai/glm-5.3,qwen/qwen3.8-flash"`.
+ * Whitespace around ids is trimmed and empty entries (from a blank var,
+ * trailing commas, etc.) are dropped.
  *
  * An empty/undefined input yields an empty array, meaning `/api/models`
  * should serve only the cached upstream list.

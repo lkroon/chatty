@@ -73,9 +73,17 @@ Every Argo CD sync will `ImagePullBackOff` until this is done.
 kubectl -n chatty create secret generic chatty-auth --from-env-file=.env
 ```
 
-with a minimal `.env` containing exactly `OPENCODE_API_KEY`,
+with a minimal `.env` containing exactly `OPENROUTER_API_KEY`,
 `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `SESSION_SECRET` and
 `BRAVE_SEARCH_API_KEY`.
+
+**Existing OpenCode installations:** provision a **new, valid OpenRouter
+credential** and add it as `OPENROUTER_API_KEY` **before** the first sync of
+this release. Do not reuse the OpenCode key value; provider credentials are not
+interchangeable. The new Deployment requires that exact key, and the API also
+refuses to start without it or without an available model. Keep
+`OPENCODE_API_KEY` with its original value only temporarily if you are following
+the full-stack rollback procedure.
 
 **The Brave key is required, not optional.** The chart ships
 `app.webSearchEnabled: true` with `app.searchProvider: brave`, and that
@@ -89,11 +97,33 @@ pre-Wave-1.5 behaviour. See
 and [`deployment.md` → Web search](deployment.md#web-search-wave-15) — do not
 reuse the full dev `.env` for this.
 
+**6b. Review embedding settings and optionally create `chatty-embeddings`**
+
+Review `embeddings.baseUrl`, `embeddings.model`, and the fixed
+`embeddings.dimensions: 1536` in `charts/chatty/values.yaml`. If semantic search
+is wanted, create the dedicated Secret using the permissions-restricted env-file
+procedure in
+[`deployment.md` → Create or rotate the dedicated Secret](deployment.md#create-or-rotate-the-dedicated-secret).
+That Secret must contain only `EMBEDDING_API_KEY`; never put its value in chart
+values, Git, docs, or literal shell arguments. The platform script does not
+create this separate Secret.
+
+The API reference is optional, so missing embedding configuration does not
+prevent chat boot; search reports embeddings unavailable. Backfill requires the
+Secret/key. The suspended CronJob has `backoffLimit: 0` and passes canary
+defaults of 64 messages, 1 provider request, a 1000 ms interval, and a 300 s
+deadline—not a full backfill. Cap exhaustion marks state `failed` and exits
+nonzero; additional pending work needs a new preflight, reviewed cap override,
+explicit approval, and new Job. Every initiation, continuation, and zero-work
+rerun requires fresh approval. See
+[`deployment.md` → Embedding configuration and manual backfill](deployment.md#embedding-configuration-and-manual-backfill).
+Do not unsuspend the CronJob or run a backfill as part of this checklist.
+
 **7. Set `ALLOWED_EMAILS` to the real allowlist**
 
 Do this **before step 3's DNS record goes live** (or at minimum, before it
 resolves publicly) — the allowlist is the only thing standing between the
-open internet and the metered OpenCode key once the app is reachable.
+open internet and the metered OpenRouter key once the app is reachable.
 `ALLOWED_EMAILS` is a chart value (`values.yaml`), a CSV of full email
 addresses, matched case-insensitively.
 
@@ -161,7 +191,7 @@ ssh root@chat.lkroon.nl
 git clone https://github.com/lkroon/chatty.git && cd chatty
 # minimal secret file, five keys, never committed:
 cat > /root/chatty-auth.env <<'EOF'
-OPENCODE_API_KEY=...
+OPENROUTER_API_KEY=...
 GOOGLE_CLIENT_ID=...
 GOOGLE_CLIENT_SECRET=...
 SESSION_SECRET=...

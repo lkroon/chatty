@@ -26,7 +26,7 @@ APPLICATION_MANIFEST=argocd/chatty-kind.yaml
 
 if [[ ! -f .env ]]; then
   echo "ERROR: .env not found at repo root. Create it with SESSION_SECRET," >&2
-  echo "GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and OPENCODE_API_KEY (values" >&2
+  echo "GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and OPENROUTER_API_KEY (values" >&2
   echo "unquoted) -- these four map straight onto the chatty-auth" >&2
   echo "Secret. Non-secret app config (APP_ORIGIN, ALLOWED_EMAILS, etc.)" >&2
   echo "belongs in charts/chatty/values.yaml, not here." >&2
@@ -60,7 +60,7 @@ kubectl --context "$CTX" create namespace chatty --dry-run=client -o yaml \
 # weight at best), and a dev DATABASE_URL sitting in a cluster Secret is a
 # misleading thing to leave lying around. BRAVE_SEARCH_API_KEY is optional:
 # only needed when app.searchProvider=brave with web search on.
-SECRET_KEYS=(OPENCODE_API_KEY GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_TOKEN_ENCRYPTION_KEY SESSION_SECRET BRAVE_SEARCH_API_KEY)
+SECRET_KEYS=(OPENROUTER_API_KEY GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_TOKEN_ENCRYPTION_KEY SESSION_SECRET BRAVE_SEARCH_API_KEY)
 SECRET_ARGS=()
 for key in "${SECRET_KEYS[@]}"; do
   value=$(grep -E "^${key}=" .env | tail -n1 | cut -d= -f2-) || true

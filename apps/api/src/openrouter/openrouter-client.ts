@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { SseFrameParser } from './sse-frame-parser';
 import {
   AccumulatedToolCall,
-  OpencodeChatCompletionParams,
-  OpencodeStreamChunk,
-  OpencodeUpstreamError,
-} from './opencode-client.types';
+  OpenrouterChatCompletionParams,
+  OpenrouterStreamChunk,
+  OpenrouterUpstreamError,
+} from './openrouter-client.types';
 
 /** Upstream error bodies are short; this only guards against a stray HTML page. */
 const MAX_ERROR_BODY_CHARS = 500;
@@ -31,64 +31,68 @@ interface ParsedFrame {
    * silently loses calls 2..n.
    */
   toolCallFragments?: ToolCallFragment[];
-  /** Raw string form of a `cost` field, if this frame carried one. */
+  /** Raw string form of a `usage.cost` (or legacy top-level `cost`) field. */
   cost?: string;
 }
 
 /**
- * Thin client for the OpenCode Go subscription's upstream chat-completion
- * API. Uses Node 22's global `fetch` — no third-party HTTP client.
+ * Thin client for the OpenRouter upstream chat-completion API. Uses
+ * Node 22's global `fetch` — no third-party HTTP client.
  *
- * Verified against the live API on 2026-09-02 (see the Wave 1.5 plan):
- * `OPENCODE_BASE_URL` defaults to `https://opencode.ai/zen/go/v1`;
- * `POST /chat/completions` is OpenAI-compatible chat-completions streaming,
- * and additionally accepts a top-level `tools` array in OpenAI
- * function-calling format. Since 2026-09 it also *requires* an
- * `x-opencode-session` header — every request without one is rejected 400
- * `MissingSessionID`, whatever the model or payload. A completion signals its end **twice** — a
- * `finish_reason` frame, then a separate `data: [DONE]` frame — and a
- * trailing `{"choices":[],"cost":"…"}` frame can arrive **after**
- * `[DONE]`. This client reads the whole response body before yielding its
- * one `done` chunk so that trailing frame is never lost; `delta`/`reasoning`
- * chunks are still yielded the moment their frame arrives, so the stream is
- * progressive all the way up to that point.
+ * `OPENROUTER_BASE_URL` defaults to `https://openrouter.ai/api/v1`;
+ * `POST /chat/completions` is OpenAI-compatible chat-completions
+ * streaming, and additionally accepts a top-level `tools` array in OpenAI
+ * function-calling format. OpenRouter has no per-conversation session
+ * header — routing a conversation's rounds together is entirely on the
+ * caller's `messages` history. The request sends
+ * `stream_options: { include_usage: true }` so the stream's final chunk
+ * carries `usage`, whose `cost` field is the round's price in USD. A
+ * completion signals its end **twice** — a `finish_reason` frame, then a
+ * separate `data: [DONE]` frame — and the `usage` trailer can arrive
+ * **after** `[DONE]`. This client reads the whole response body before
+ * yielding its one `done` chunk so that trailer is never lost;
+ * `delta`/`reasoning` chunks are still yielded the moment their frame
+ * arrives, so the stream is progressive all the way up to that point.
+ * Idle keep-alive comment frames (`: OPENROUTER PROCESSING`) carry no
+ * `data:` line and are dropped by the SseFrameParser.
  *
  * Tool calls stream as fragments keyed by `index` (`delta.tool_calls[]`);
  * reassembly by index happens entirely inside this client — a consumer
- * only ever sees the fully reassembled calls, attached to the `done` chunk.
- * The framing is treated as advisory rather than fixed, because it is not
- * one shape in practice: a frame may carry several `tool_calls` entries at
- * once, may repeat entries it already sent, may deliver them in the same
- * frame as `finish_reason`, and may hand back `function.arguments` already
- * parsed into an object instead of as a JSON string fragment. Every one of
- * those was silently lossy until 2026-09-16 and surfaced to the user as a
- * tool that "failed repeatedly" for no visible reason.
+ * only ever sees the fully reassembled calls, attached to the `done`
+ * chunk. The framing is treated as advisory rather than fixed, because it
+ * is not one shape in practice: a frame may carry several `tool_calls`
+ * entries at once, may repeat entries it already sent, may deliver them
+ * in the same frame as `finish_reason`, and may hand back
+ * `function.arguments` already parsed into an object instead of as a
+ * JSON string fragment. Every one of those is silently lossy if only
+ * the happy path is handled, and it surfaces to the user as a tool that
+ * "failed repeatedly" for no visible reason.
  *
  * Behind a narrow class interface deliberately: leaves room for a second
  * transport later without callers caring, but only fetch-based streaming
  * is implemented.
  */
-export class OpencodeClient {
+export class OpenrouterClient {
   constructor(
     private readonly baseUrl: string,
     private readonly apiKey: string,
   ) {}
 
   async *streamChatCompletion(
-    params: OpencodeChatCompletionParams,
-  ): AsyncGenerator<OpencodeStreamChunk> {
+    params: OpenrouterChatCompletionParams,
+  ): AsyncGenerator<OpenrouterStreamChunk> {
     const response = await fetch(`${this.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${this.apiKey}`,
-        'x-opencode-session': params.sessionId,
       },
       body: JSON.stringify({
         model: params.model,
         messages: params.messages,
         tools: params.tools,
         stream: true,
+        stream_options: { include_usage: true },
       }),
       signal: params.signal,
     });
@@ -96,17 +100,17 @@ export class OpencodeClient {
     if (!response.ok) {
       // Read the body before throwing: it is the only place the upstream
       // says *why*, and the response is discarded a line later.
-      const body = await OpencodeClient.readErrorBody(response);
-      throw new OpencodeUpstreamError(
+      const body = await OpenrouterClient.readErrorBody(response);
+      throw new OpenrouterUpstreamError(
         response.status,
-        `OpenCode upstream responded ${response.status}`,
+        `OpenRouter upstream responded ${response.status}`,
         body,
       );
     }
     if (!response.body) {
-      throw new OpencodeUpstreamError(
+      throw new OpenrouterUpstreamError(
         response.status,
-        'OpenCode upstream returned no response body',
+        'OpenRouter upstream returned no response body',
       );
     }
 
@@ -126,8 +130,8 @@ export class OpencodeClient {
 
     const handleFrame = function* (
       raw: string,
-    ): Generator<OpencodeStreamChunk> {
-      const parsed = OpencodeClient.parseFrame(raw);
+    ): Generator<OpenrouterStreamChunk> {
+      const parsed = OpenrouterClient.parseFrame(raw);
       if (!parsed) {
         return;
       }
@@ -188,9 +192,9 @@ export class OpencodeClient {
     }
 
     const toolCalls =
-      OpencodeClient.buildAccumulatedToolCalls(toolCallFragments);
+      OpenrouterClient.buildAccumulatedToolCalls(toolCallFragments);
     const cost =
-      costRaw === undefined ? null : OpencodeClient.parseCost(costRaw);
+      costRaw === undefined ? null : OpenrouterClient.parseCost(costRaw);
     yield {
       type: 'done',
       finishReason: finishReason ?? 'stop',
@@ -248,16 +252,28 @@ export class OpencodeClient {
       // otherwise-good stream.
       return null;
     }
-    const body = parsed as { choices?: unknown[]; cost?: unknown };
+    const body = parsed as {
+      choices?: unknown[];
+      cost?: unknown;
+      usage?: { cost?: unknown };
+    };
     const result: ParsedFrame = { literalDone: false, reasoning: false };
     if (typeof body.cost === 'string' || typeof body.cost === 'number') {
       result.cost = String(body.cost);
+    } else if (
+      typeof body.usage?.cost === 'string' ||
+      typeof body.usage?.cost === 'number'
+    ) {
+      // OpenRouter's usage trailer (enabled by the `include_usage`
+      // stream option we send): `usage.cost` is the round's price in USD.
+      result.cost = String(body.usage.cost);
     }
 
     const choice = body.choices?.[0] as
       | {
           delta?: {
             content?: string;
+            reasoning?: string;
             reasoning_content?: string;
             tool_calls?: unknown[];
           };
@@ -278,7 +294,7 @@ export class OpencodeClient {
     if (Array.isArray(toolCalls) && toolCalls.length > 0) {
       const fragments = toolCalls
         .map((entry, position) =>
-          OpencodeClient.parseToolCallEntry(entry, position),
+          OpenrouterClient.parseToolCallEntry(entry, position),
         )
         .filter((fragment): fragment is ToolCallFragment => fragment !== null);
       if (fragments.length > 0) {
@@ -287,9 +303,13 @@ export class OpencodeClient {
       return result;
     }
 
+    // OpenRouter streams chain-of-thought as `delta.reasoning`;
+    // `reasoning_content` is the shape other OpenAI-compatible upstreams
+    // use, kept so a base-url swap doesn't silently drop the signal.
     if (
-      typeof delta?.reasoning_content === 'string' &&
-      delta.reasoning_content.length > 0
+      (typeof delta?.reasoning === 'string' && delta.reasoning.length > 0) ||
+      (typeof delta?.reasoning_content === 'string' &&
+        delta.reasoning_content.length > 0)
     ) {
       result.reasoning = true;
       return result;

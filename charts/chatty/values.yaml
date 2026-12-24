@@ -16,11 +16,11 @@ app:
   # string means nobody is allowed in — set this before a real deploy.
   allowedEmails: "luckroon92@gmail.com"
   dailyMessageLimit: 200
-  # e.g. https://opencode.ai/zen/go/v1 — verified 2026-09-02, see .env.example.
-  opencodeBaseUrl: "https://opencode.ai/zen/go/v1"
-  # CSV of bare model ids. Empty = /api/models serves only the cached
-  # upstream list.
-  opencodeModels: ""
+  # e.g. https://openrouter.ai/api/v1 — see .env.example.
+  openrouterBaseUrl: "https://openrouter.ai/api/v1"
+  # CSV of OpenRouter model ids (org-prefixed slugs). Empty = /api/models
+  # serves only the cached upstream list.
+  openrouterModels: ""
   # Wave 1.5 — model-driven web_search/web_fetch tools. Off = no `tools`
   # sent upstream, no chips, byte-for-byte the pre-Wave-1.5 behaviour.
   #
@@ -37,12 +37,6 @@ app:
   # Only used when searchProvider=searxng; ignored (and may be left
   # empty) for brave. No trailing slash.
   searxngBaseUrl: ""
-  # CSV of model ids allowed to receive a `tools` array. Each one here was
-  # live-probed against the real OpenCode API and confirmed to honor
-  # `tools` and actually call the function (2026-09-02). An id not in this
-  # list streams with no `tools` sent and no chips, rather than risk a
-  # silent no-op tool call against an unverified model.
-  toolCapableModels: glm-5.3,glm-5.3-flash,glm-5,deepseek-v4-flash,qwen3.8-flash,kimi-k2.7-code,mimo-v2.5
   # Wave 2 — the model may propose a calendar event, task or email; only a
   # user tap creates or sends it (POST /api/proposals/:id/confirm re-reads
   # the stored row). Off = those tools are not offered at all.
@@ -56,14 +50,41 @@ app:
   briefingTimeZone: Europe/Amsterdam
   # Model that writes the briefing summary. Deliberately not the chat
   # model picker's value.
-  briefingModel: glm-5.3-flash
+  briefingModel: z-ai/glm-5.3-flash
 
 # Name of the Secret created out-of-band by the operator (kubectl, not this
-# chart) with keys OPENCODE_API_KEY, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
+# chart) with keys OPENROUTER_API_KEY, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
 # SESSION_SECRET, GOOGLE_TOKEN_ENCRYPTION_KEY, plus BRAVE_SEARCH_API_KEY when
 # app.searchProvider=brave (omit it entirely for searxng — envFrom tolerates
 # its absence, the provider adapter does not). See k8s/cluster-up.sh.
 authSecretName: chatty-auth
+
+# Non-secret embedding provider configuration. The API key is deliberately
+# absent: it belongs only in the out-of-band Secret named below, whose sole
+# key is EMBEDDING_API_KEY. The API references that Secret optionally so chat
+# can boot without embeddings; the manual backfill Job requires it.
+embeddings:
+  baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai"
+  model: "gemini-embedding-001"
+  # Fixed to match message_embeddings.embedding vector(1536). Changing this
+  # requires a separately approved migration and backfill, not a values tweak.
+  dimensions: 1536
+  secretName: chatty-embeddings
+  backfill:
+    # Conservative limits for each explicitly approved manual Job. Preflight
+    # must justify any override before initiation; interval spaces requests
+    # when maxRequests is raised and is not itself a cost cap.
+    maxMessages: 64
+    maxRequests: 1
+    requestIntervalMs: 1000
+    activeDeadlineSeconds: 300
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        cpu: 250m
+        memory: 256Mi
 
 db:
   # Dev-grade credentials; move to sealed-secrets/SOPS before a public deploy
