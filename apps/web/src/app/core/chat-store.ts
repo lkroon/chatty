@@ -36,7 +36,7 @@ const LEGACY_MODEL_STORAGE_KEY = 'oc-model';
  * the first available model, so a retired id degrades instead of breaking.
  * Once the user picks anything, their stored choice wins for good.
  */
-const PREFERRED_DEFAULT_MODEL_ID = 'z-ai/glm-5.3-flash';
+const PREFERRED_DEFAULT_MODEL_ID = 'mistralai/mistral-5-flash';
 
 /**
  * Signal-based store for the chat feature: conversation list, active

@@ -162,14 +162,14 @@ describe('ChatStore', () => {
     localStorage.removeItem('chatty-model-choice');
   });
 
-  it('prefers z-ai/glm-5.3-flash over list order when nothing is stored', () => {
+  it('prefers mistralai/mistral-5-flash over list order when nothing is stored', () => {
     TestBed.resetTestingModule();
     api = new FakeChatApi();
     // Deliberately not first: models[0] is what the old behaviour picked, and
     // upstream list order is nobody's decision.
     api.models = [
       { id: 'model-a', label: 'Model A', family: 'fam' },
-      { id: 'z-ai/glm-5.3-flash', label: 'z-ai/glm-5.3-flash', family: 'openrouter' },
+      { id: 'mistralai/mistral-5-flash', label: 'mistralai/mistral-5-flash', family: 'openrouter' },
     ];
     TestBed.configureTestingModule({
       providers: [
@@ -179,7 +179,7 @@ describe('ChatStore', () => {
       ],
     });
     store = TestBed.inject(ChatStore);
-    expect(store.selectedModelId()).toBe('z-ai/glm-5.3-flash');
+    expect(store.selectedModelId()).toBe('mistralai/mistral-5-flash');
   });
 
   it('lets a stored choice beat the preferred default', () => {
@@ -188,7 +188,7 @@ describe('ChatStore', () => {
     api = new FakeChatApi();
     api.models = [
       { id: 'model-a', label: 'Model A', family: 'fam' },
-      { id: 'z-ai/glm-5.3-flash', label: 'z-ai/glm-5.3-flash', family: 'openrouter' },
+      { id: 'mistralai/mistral-5-flash', label: 'mistralai/mistral-5-flash', family: 'openrouter' },
     ];
     TestBed.configureTestingModule({
       providers: [
@@ -220,7 +220,7 @@ describe('ChatStore', () => {
     api = new FakeChatApi();
     api.models = [
       { id: 'model-b', label: 'Model B', family: 'fam' },
-      { id: 'z-ai/glm-5.3-flash', label: 'z-ai/glm-5.3-flash', family: 'openrouter' },
+      { id: 'mistralai/mistral-5-flash', label: 'mistralai/mistral-5-flash', family: 'openrouter' },
     ];
     TestBed.configureTestingModule({
       providers: [
@@ -230,7 +230,7 @@ describe('ChatStore', () => {
       ],
     });
     store = TestBed.inject(ChatStore);
-    expect(store.selectedModelId()).toBe('z-ai/glm-5.3-flash');
+    expect(store.selectedModelId()).toBe('mistralai/mistral-5-flash');
     expect(localStorage.getItem('oc-model')).toBeNull();
   });
 
