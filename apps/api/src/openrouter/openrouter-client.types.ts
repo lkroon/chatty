@@ -1,31 +1,23 @@
 import type { ToolDefinition } from '../tools/tool-runtime';
 
-export interface OpencodeToolCall {
+export interface OpenrouterToolCall {
   id: string;
   type: 'function';
   function: { name: string; arguments: string };
 }
 
-export interface OpencodeMessage {
+export interface OpenrouterMessage {
   role: 'user' | 'assistant' | 'system' | 'tool';
   content: string;
   /** Assistant messages that requested tools echo these back verbatim on the next round. */
-  tool_calls?: OpencodeToolCall[];
+  tool_calls?: OpenrouterToolCall[];
   /** Set on a `role: 'tool'` message — the id of the call this message answers. */
   tool_call_id?: string;
 }
 
-export interface OpencodeChatCompletionParams {
+export interface OpenrouterChatCompletionParams {
   model: string;
-  messages: OpencodeMessage[];
-  /**
-   * Sent as the `x-opencode-session` header, which the upstream requires on
-   * every completion — without it the request is rejected 400
-   * `MissingSessionID`. Any stable non-empty string is accepted; callers pass
-   * the id of whatever conversation the round belongs to so the upstream can
-   * route a conversation's rounds together.
-   */
-  sessionId: string;
+  messages: OpenrouterMessage[];
   /** Omitted entirely (not sent as an empty array) when tools shouldn't be offered this round. */
   tools?: ToolDefinition[];
   signal?: AbortSignal;
@@ -41,16 +33,16 @@ export interface AccumulatedToolCall {
 
 /**
  * One piece of a streamed completion, already normalized away from the
- * OpenCode upstream's raw SSE JSON shape. Tool-call fragments and the
- * upstream's double end-of-stream signal (a `finish_reason` frame *and* a
- * later `[DONE]`) are reassembled internally by `OpencodeClient` — a
- * consumer only ever sees `delta`, `reasoning` and exactly one `done` per
- * round, and `done` carries whatever tool calls and cost were captured.
+ * OpenRouter upstream's raw SSE JSON shape. Tool-call fragments and the
+ * end-of-stream signal (`finish_reason` frame, `usage` trailer, then
+ * `[DONE]`) are reassembled internally by `OpenrouterClient` — a consumer
+ * only ever sees `delta`, `reasoning` and exactly one `done` per round,
+ * and `done` carries whatever tool calls and cost were captured.
  */
-export type OpencodeStreamChunk =
+export type OpenrouterStreamChunk =
   | { type: 'delta'; text: string }
   /**
-   * The model's chain of thought is streaming (`delta.reasoning_content`
+   * The model's chain of thought is streaming (`delta.reasoning`
    * upstream). Carries no text — the reasoning itself is never surfaced
    * beyond this signal.
    */
@@ -59,12 +51,12 @@ export type OpencodeStreamChunk =
       type: 'done';
       finishReason: string;
       toolCalls?: AccumulatedToolCall[];
-      /** `Number(cost)` from the trailing upstream frame, or `null` when absent/unparseable. */
+      /** USD cost from the trailer frame's usage, or `null` when absent/unparseable. */
       cost: number | null;
     };
 
-/** Thrown by OpencodeClient for any non-2xx response from the upstream. */
-export class OpencodeUpstreamError extends Error {
+/** Thrown by OpenrouterClient for upstream HTTP and streaming errors. */
+export class OpenrouterUpstreamError extends Error {
   constructor(
     public readonly status: number,
     message: string,
@@ -77,6 +69,6 @@ export class OpencodeUpstreamError extends Error {
     public readonly body?: string,
   ) {
     super(message);
-    this.name = 'OpencodeUpstreamError';
+    this.name = 'OpenrouterUpstreamError';
   }
 }

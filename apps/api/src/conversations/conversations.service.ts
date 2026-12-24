@@ -14,7 +14,6 @@ import type {
 } from '@contracts/conversation';
 import {
   conversations,
-  messageEmbeddings,
   messageToolCalls,
   messages,
 } from '../db/schema';
@@ -23,6 +22,8 @@ import { toProposalCard } from '../proposals/proposal-card';
 import { ProposalsRepository } from '../proposals/proposals.repository';
 import type { Embedder } from '../embeddings/embeddings.service';
 import { EMBEDDER } from '../embeddings/embeddings.service';
+import { normalizeEmbeddingVector } from '../embeddings/embedding-vector';
+import { toVectorLiteral } from '../search/vector-literal';
 import type {
   ConversationHistoryMessage,
   ConversationStore,
@@ -204,12 +205,26 @@ export class ConversationsService implements ConversationStore {
     }
     void this.embedder
       .embedText(content)
-      .then((embedding) =>
-        this.db
-          .insert(messageEmbeddings)
-          .values({ messageId, embedding, model: this.embedder.model })
-          .onConflictDoNothing({ target: messageEmbeddings.messageId }),
-      )
+      .then(async (embedding) => {
+        const validEmbedding = normalizeEmbeddingVector(
+          embedding,
+          this.embedder.dimensions,
+        );
+        await this.db.execute(sql`
+          insert into message_embeddings (message_id, embedding, model)
+          select ${messageId}::uuid, ${toVectorLiteral(validEmbedding)}::vector, ${this.embedder.model}
+          where not exists (
+            select 1
+              from embedding_backfill_state
+             where id = 1
+               and status = 'completed'
+               and (
+                 model is distinct from ${this.embedder.model}
+                 or dimensions is distinct from ${this.embedder.dimensions}
+               )
+          )
+          on conflict (message_id) do nothing`);
+      })
       .catch((err) => {
         this.logger.warn(
           `best-effort embedding failed for message ${messageId}: ${

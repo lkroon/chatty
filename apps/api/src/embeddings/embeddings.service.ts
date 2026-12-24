@@ -13,6 +13,7 @@ export interface Embedder {
   readonly enabled: boolean;
   /** The embedding model id, stored per row so a future backfill can tell them apart. */
   readonly model: string;
+  readonly dimensions: number;
   embedText(text: string): Promise<number[]>;
   embedTexts(texts: string[]): Promise<number[][]>;
 }

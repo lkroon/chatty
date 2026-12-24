@@ -26,7 +26,7 @@ APPLICATION_MANIFEST=argocd/chatty-kind.yaml
 
 if [[ ! -f .env ]]; then
   echo "ERROR: .env not found at repo root. Create it with SESSION_SECRET," >&2
-  echo "GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and OPENCODE_API_KEY (values" >&2
+  echo "GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and OPENROUTER_API_KEY (values" >&2
   echo "unquoted) -- these four map straight onto the chatty-auth" >&2
   echo "Secret. Non-secret app config (APP_ORIGIN, ALLOWED_EMAILS, etc.)" >&2
   echo "belongs in charts/chatty/values.yaml, not here." >&2
@@ -60,7 +60,10 @@ kubectl --context "$CTX" create namespace chatty --dry-run=client -o yaml \
 # weight at best), and a dev DATABASE_URL sitting in a cluster Secret is a
 # misleading thing to leave lying around. BRAVE_SEARCH_API_KEY is optional:
 # only needed when app.searchProvider=brave with web search on.
-SECRET_KEYS=(OPENCODE_API_KEY GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_TOKEN_ENCRYPTION_KEY SESSION_SECRET BRAVE_SEARCH_API_KEY)
+SECRET_KEYS=(OPENROUTER_API_KEY GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_TOKEN_ENCRYPTION_KEY SESSION_SECRET BRAVE_SEARCH_API_KEY)
+# Temporary OpenCode -> OpenRouter rollback key; see docs/deployment.md for
+# its explicit removal after the rollback window. Do not retain arbitrary keys.
+RETAINED_SECRET_KEYS=(OPENCODE_API_KEY)
 SECRET_ARGS=()
 for key in "${SECRET_KEYS[@]}"; do
   value=$(grep -E "^${key}=" .env | tail -n1 | cut -d= -f2-) || true
@@ -69,6 +72,37 @@ for key in "${SECRET_KEYS[@]}"; do
   elif [[ "${key}" != "BRAVE_SEARCH_API_KEY" ]]; then
     echo "ERROR: ${key} missing or empty in .env" >&2
     exit 1
+  fi
+done
+# Use an explicitly supplied rollback value when present; otherwise carry the
+# existing value forward without displaying it. Omitting the key from .env is
+# not removal: use the documented patch + current-only apply after migration.
+for key in "${RETAINED_SECRET_KEYS[@]}"; do
+  value=$(grep -E "^${key}=" .env | tail -n1 | cut -d= -f2- || true)
+  if [[ -z "${value}" ]]; then
+    read_error_file=$(mktemp)
+    trap 'rm -f "$read_error_file"' EXIT
+    if encoded=$(kubectl --context "$CTX" -n chatty get secret chatty-auth \
+      -o jsonpath="{.data.${key}}" 2>"$read_error_file"); then
+      if [[ -n "${encoded}" ]]; then
+        if ! value=$(printf '%s' "${encoded}" | base64 -d 2>/dev/null); then
+          echo "ERROR: could not decode existing ${key} in chatty-auth; aborting before Secret apply" >&2
+          exit 1
+        fi
+      else
+        value=""
+      fi
+    elif grep -Eiq "Error from server \\(NotFound\\)|jsonpath.*not[ -]found|secrets?.*not[ -]found|${key}.*not[ -]found|the server could not find the requested resource|^NotFound$|^not[ -]found$" "$read_error_file"; then
+      value=""
+    else
+      echo "ERROR: could not read existing ${key} from chatty-auth; aborting before Secret apply" >&2
+      exit 1
+    fi
+    rm -f "$read_error_file"
+    trap - EXIT
+  fi
+  if [[ -n "${value}" ]]; then
+    SECRET_ARGS+=(--from-literal="${key}=${value}")
   fi
 done
 kubectl --context "$CTX" -n chatty create secret generic chatty-auth \

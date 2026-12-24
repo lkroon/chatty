@@ -1,5 +1,6 @@
 # Node / npm workspaces (node_modules can exist at root and per-workspace)
 node_modules/
+/node_modules.root-owned-broken/
 
 # Env
 .env

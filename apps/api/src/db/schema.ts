@@ -111,6 +111,26 @@ export const messageEmbeddings = pgTable('message_embeddings', {
     .default(sql`now()`),
 });
 
+export const embeddingBackfillState = pgTable(
+  'embedding_backfill_state',
+  {
+    id: integer('id').primaryKey().default(1),
+    status: text('status').notNull().default('pending'),
+    model: text('model'),
+    dimensions: integer('dimensions'),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .notNull()
+      .default(sql`now()`),
+  },
+  (table) => [
+    check('embedding_backfill_state_singleton_check', sql`${table.id} = 1`),
+    check(
+      'embedding_backfill_state_status_check',
+      sql`${table.status} in ('pending','running','completed','failed')`,
+    ),
+  ],
+);
+
 // Wave 1.5: the tool calls (web_search/web_fetch) an assistant message's
 // exchange made, one row per call, in `ordinal` order. Tool results
 // themselves are never stored here (or anywhere) — see the plan's "Tool

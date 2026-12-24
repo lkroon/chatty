@@ -38,18 +38,22 @@ spec:
               value: {{ .Values.app.allowedEmails | quote }}
             - name: DAILY_MESSAGE_LIMIT
               value: {{ .Values.app.dailyMessageLimit | quote }}
-            - name: OPENCODE_BASE_URL
-              value: {{ .Values.app.opencodeBaseUrl | quote }}
-            - name: OPENCODE_MODELS
-              value: {{ .Values.app.opencodeModels | quote }}
+            - name: OPENROUTER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.authSecretName }}
+                  key: OPENROUTER_API_KEY
+                  optional: false
+            - name: OPENROUTER_BASE_URL
+              value: {{ .Values.app.openrouterBaseUrl | quote }}
+            - name: OPENROUTER_MODELS
+              value: {{ .Values.app.openrouterModels | quote }}
             - name: WEB_SEARCH_ENABLED
               value: {{ .Values.app.webSearchEnabled | quote }}
             - name: SEARCH_PROVIDER
               value: {{ .Values.app.searchProvider | quote }}
             - name: SEARXNG_BASE_URL
               value: {{ .Values.app.searxngBaseUrl | quote }}
-            - name: TOOL_CAPABLE_MODELS
-              value: {{ .Values.app.toolCapableModels | quote }}
             - name: GOOGLE_WRITE_TOOLS_ENABLED
               value: {{ .Values.app.googleWriteToolsEnabled | quote }}
             - name: PROPOSAL_TTL_DAYS
@@ -58,6 +62,18 @@ spec:
               value: {{ .Values.app.briefingTimeZone | quote }}
             - name: BRIEFING_MODEL
               value: {{ .Values.app.briefingModel | quote }}
+            - name: EMBEDDING_BASE_URL
+              value: {{ .Values.embeddings.baseUrl | quote }}
+            - name: EMBEDDING_MODEL
+              value: {{ .Values.embeddings.model | quote }}
+            - name: EMBEDDING_DIMENSIONS
+              value: {{ .Values.embeddings.dimensions | quote }}
+            - name: EMBEDDING_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.embeddings.secretName }}
+                  key: EMBEDDING_API_KEY
+                  optional: true
             - name: APP_VERSION
               value: {{ .Values.imageTag | quote }}
             # Downward API: pod identity, useful for logs/diagnostics
@@ -78,7 +94,7 @@ spec:
                 fieldRef:
                   fieldPath: spec.nodeName
           envFrom:
-            # Created out-of-band (kubectl, not this chart): OPENCODE_API_KEY,
+            # Created out-of-band (kubectl, not this chart): OPENROUTER_API_KEY,
             # GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, SESSION_SECRET,
             # GOOGLE_TOKEN_ENCRYPTION_KEY. See k8s/cluster-up.sh.
             - secretRef:

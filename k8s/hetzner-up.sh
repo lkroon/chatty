@@ -56,7 +56,10 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
 # Every key the app reads from the Secret. BRAVE_SEARCH_API_KEY is required,
 # not optional: values.yaml ships webSearchEnabled: true with
 # searchProvider: brave, and the pod deliberately fails at boot without it.
-SECRET_KEYS=(OPENCODE_API_KEY GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET SESSION_SECRET BRAVE_SEARCH_API_KEY)
+SECRET_KEYS=(OPENROUTER_API_KEY GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET SESSION_SECRET BRAVE_SEARCH_API_KEY)
+# Temporary OpenCode -> OpenRouter rollback key; see docs/deployment.md for
+# its explicit removal after the rollback window. Do not retain arbitrary keys.
+RETAINED_SECRET_KEYS=(OPENCODE_API_KEY)
 SECRET_ARGS=()
 for key in "${SECRET_KEYS[@]}"; do
   value=$(grep -E "^${key}=" "$SECRET_ENV" | tail -n1 | cut -d= -f2- || true)
@@ -168,6 +171,38 @@ kubectl -n argocd rollout status deploy/argocd-repo-server --timeout=600s
 # ------------------------------------------------------- namespace + secret
 step "namespace + $SECRET_NAME Secret"
 kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+# Use an explicitly supplied rollback value when present; otherwise carry the
+# existing value forward without displaying it. Omitting the key from the env
+# file is not removal: use the documented patch + current-only apply after
+# migration. Only the explicitly listed rollback key is carried forward.
+for key in "${RETAINED_SECRET_KEYS[@]}"; do
+  value=$(grep -E "^${key}=" "$SECRET_ENV" | tail -n1 | cut -d= -f2- || true)
+  if [[ -z "$value" ]]; then
+    read_error_file=$(mktemp)
+    trap 'rm -f "$read_error_file"' EXIT
+    if encoded=$(kubectl -n "$NAMESPACE" get secret "$SECRET_NAME" \
+      -o jsonpath="{.data.${key}}" 2>"$read_error_file"); then
+      if [[ -n "$encoded" ]]; then
+        if ! value=$(printf '%s' "$encoded" | base64 -d 2>/dev/null); then
+          echo "ERROR: could not decode existing ${key} in ${SECRET_NAME}; aborting before Secret apply" >&2
+          exit 1
+        fi
+      else
+        value=""
+      fi
+    elif grep -Eiq "Error from server \\(NotFound\\)|jsonpath.*not[ -]found|secrets?.*not[ -]found|${key}.*not[ -]found|the server could not find the requested resource|^NotFound$|^not[ -]found$" "$read_error_file"; then
+      value=""
+    else
+      echo "ERROR: could not read existing ${key} from ${SECRET_NAME}; aborting before Secret apply" >&2
+      exit 1
+    fi
+    rm -f "$read_error_file"
+    trap - EXIT
+  fi
+  if [[ -n "$value" ]]; then
+    SECRET_ARGS+=(--from-literal="${key}=${value}")
+  fi
+done
 kubectl -n "$NAMESPACE" create secret generic "$SECRET_NAME" \
   "${SECRET_ARGS[@]}" --dry-run=client -o yaml | kubectl apply -f -
 

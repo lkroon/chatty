@@ -1,5 +1,5 @@
 import { Module } from '@nestjs/common';
-import { OpencodeModule } from '../opencode/opencode.module';
+import { OpenrouterModule } from '../openrouter/openrouter.module';
 import { ConversationsModule } from '../conversations/conversations.module';
 import { ConversationsService } from '../conversations/conversations.service';
 import { DbModule } from '../db/db.module';
@@ -25,7 +25,7 @@ import { USAGE_SERVICE } from './in-memory-usage-service';
 @Module({
   // TasksModule names the account's task lists in the system prompt, so the
   // model proposes categories the user already has instead of inventing them.
-  imports: [OpencodeModule, ConversationsModule, DbModule, ProposalsModule, TasksModule],
+  imports: [OpenrouterModule, ConversationsModule, DbModule, ProposalsModule, TasksModule],
   controllers: [ChatController],
   providers: [
     ChatService,

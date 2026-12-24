@@ -8,7 +8,7 @@ import {
   startTestPostgres,
   TestPostgres,
 } from '../db/test-postgres';
-import { keywordEmbedder, oneHot } from '../embeddings/fake-embedder';
+import { EMBEDDING_DIMENSIONS, keywordEmbedder, oneHot } from '../embeddings/fake-embedder';
 import type { Embedder } from '../embeddings/embeddings.service';
 import { toVectorLiteral } from '../search/vector-literal';
 import { ConversationsService } from './conversations.service';
@@ -67,6 +67,14 @@ async function waitForEmbeddingRow(
   }
 }
 
+function vectorWithValues(values: number[]): number[] {
+  const vector = new Array<number>(EMBEDDING_DIMENSIONS).fill(0);
+  values.forEach((value, index) => {
+    vector[index] = value;
+  });
+  return vector;
+}
+
 describeIfDocker('ConversationsService (integration)', () => {
   let pg: TestPostgres;
   let pool: Pool;
@@ -98,13 +106,16 @@ describeIfDocker('ConversationsService (integration)', () => {
 
   beforeEach(async () => {
     await pool.query(
-      'TRUNCATE message_tool_calls, message_embeddings, proposals, messages, conversations, accounts RESTART IDENTITY CASCADE',
+      'TRUNCATE message_tool_calls, message_embeddings, proposals, messages, conversations, accounts, embedding_backfill_state RESTART IDENTITY CASCADE',
     );
     const { rows } = await pool.query<{ id: number }>(
       `INSERT INTO accounts (email) VALUES ('a@example.com'), ('b@example.com') RETURNING id`,
     );
     accountAId = rows[0].id;
     accountBId = rows[1].id;
+    await pool.query(
+      `INSERT INTO embedding_backfill_state (id, status) VALUES (1, 'pending')`,
+    );
   });
 
   it('creates a conversation, user message, and empty assistant placeholder when no conversationId is given', async () => {
@@ -702,10 +713,134 @@ describeIfDocker('ConversationsService (integration)', () => {
     expect(rows.length).toBe(0);
   });
 
+  const invalidLiveVectors: Array<[string, unknown]> = [
+    ['zero norm', new Array<number>(EMBEDDING_DIMENSIONS).fill(0)],
+    ['float32 underflow', vectorWithValues([1e-50])],
+    ['float32 overflow', vectorWithValues([1e100])],
+    ['NaN', [Number.NaN, ...oneHot(0).slice(1)]],
+    ['Infinity', [Number.POSITIVE_INFINITY, ...oneHot(0).slice(1)]],
+    ['wrong dimensions', oneHot(0, EMBEDDING_DIMENSIONS - 1)],
+    ['a malformed element', ['bad', ...oneHot(0).slice(1)]],
+  ];
+
+  const extremeLiveVectors: Array<[string, number[]]> = [
+    ['large', vectorWithValues([3.4e38, 3.4e38])],
+    ['small', vectorWithValues([1e-30])],
+  ];
+
+  it.each(invalidLiveVectors)(
+    'does not insert a live embedding with %s',
+    async (_label, vector) => {
+      const invalid: Embedder = {
+        enabled: true,
+        model: 'invalid-model',
+        dimensions: EMBEDDING_DIMENSIONS,
+        embedText: async () => vector as number[],
+        embedTexts: async (texts) =>
+          texts.map(() => vector as number[]),
+      };
+      const invalidService = new ConversationsService(
+        db,
+        new ProposalsRepository(db),
+        invalid,
+      );
+
+      const result = await invalidService.startExchange({
+        accountId: String(accountAId),
+        model: 'm',
+        userContent: 'alpha',
+      });
+      await sleep(200);
+      const { rows } = await pool.query(
+        'SELECT * FROM message_embeddings WHERE message_id = $1',
+        [result.userMessageId],
+      );
+      expect(result.conversationId).toBeTruthy();
+      expect(rows.length).toBe(0);
+    },
+  );
+
+  it.each(extremeLiveVectors)(
+    'normalizes %s live vectors before persistence',
+    async (_label, vector) => {
+      const extreme: Embedder = {
+        enabled: true,
+        model: 'extreme-model',
+        dimensions: EMBEDDING_DIMENSIONS,
+        embedText: async () => vector,
+        embedTexts: async (texts) => texts.map(() => vector),
+      };
+      const extremeService = new ConversationsService(
+        db,
+        new ProposalsRepository(db),
+        extreme,
+      );
+
+      const result = await extremeService.startExchange({
+        accountId: String(accountAId),
+        model: 'm',
+        userContent: 'alpha',
+      });
+      await waitForEmbeddingRow(pool, result.userMessageId);
+      const stored = await pool.query<{
+        norm: number;
+        distance: number;
+      }>(
+        `SELECT vector_norm(embedding) AS norm,
+                (embedding <=> embedding) AS distance
+           FROM message_embeddings
+          WHERE message_id = $1`,
+        [result.userMessageId],
+      );
+      expect(Number.isFinite(stored.rows[0].norm)).toBe(true);
+      expect(stored.rows[0].norm).toBeGreaterThan(0);
+      expect(Number.isFinite(stored.rows[0].distance)).toBe(true);
+    },
+  );
+
+  it('skips live writes when completed backfill metadata is incompatible', async () => {
+    await pool.query(
+      `UPDATE embedding_backfill_state
+          SET status = 'completed', model = 'old-model', dimensions = $1
+        WHERE id = 1`,
+      [EMBEDDING_DIMENSIONS],
+    );
+
+    const result = await service.startExchange({
+      accountId: String(accountAId),
+      model: 'm',
+      userContent: 'alpha',
+    });
+    await sleep(200);
+    const { rows } = await pool.query(
+      'SELECT * FROM message_embeddings WHERE message_id = $1',
+      [result.userMessageId],
+    );
+    expect(rows.length).toBe(0);
+  });
+
+  it('allows live writes when completed backfill metadata matches', async () => {
+    await pool.query(
+      `UPDATE embedding_backfill_state
+          SET status = 'completed', model = 'fake-embedding-model', dimensions = $1
+        WHERE id = 1`,
+      [EMBEDDING_DIMENSIONS],
+    );
+
+    const result = await service.startExchange({
+      accountId: String(accountAId),
+      model: 'm',
+      userContent: 'alpha',
+    });
+    const row = await waitForEmbeddingRow(pool, result.userMessageId);
+    expect(row.model).toBe('fake-embedding-model');
+  });
+
   it('never fails the chat turn when the embedder errors', async () => {
     const failing: Embedder = {
       enabled: true,
       model: 'failing-model',
+      dimensions: EMBEDDING_DIMENSIONS,
       embedText: () => Promise.reject(new Error('provider down')),
       embedTexts: () => Promise.reject(new Error('provider down')),
     };

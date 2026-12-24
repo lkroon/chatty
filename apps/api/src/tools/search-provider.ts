@@ -113,7 +113,7 @@ export class BraveSearchProvider implements SearchProvider {
 /**
  * A provider that exists only to satisfy the ToolRuntime constructor when
  * web search is off. Nothing can reach it: with WEB_SEARCH_ENABLED unset,
- * isToolCapableModel() is false for every model, so no `tools` array is ever
+ * isWebSearchEnabled() is false, so no `tools` array is ever
  * sent upstream and no tool call can come back. It throws rather than
  * returning [] so that a future wiring mistake surfaces as a loud error
  * instead of a search that silently finds nothing.

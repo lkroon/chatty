@@ -1,0 +1,54 @@
+# Suspended by default: every manual Job and every resumption requires
+# explicit operator approval after the read-only preflight in docs/deployment.md.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: chatty-embedding-backfill
+spec:
+  # Required by Kubernetes but inert while suspend=true. Do not unsuspend.
+  schedule: "0 0 * * *"
+  suspend: true
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      # A failed manual run must never be retried automatically: retries can
+      # multiply embedding-provider usage and cost.
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ .Values.embeddings.backfill.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            app: chatty-embedding-backfill
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: backfill
+              image: {{ .Values.imageRegistry }}/chatty:{{ .Values.imageTag }}
+              imagePullPolicy: IfNotPresent
+              command: ["node", "dist/db/backfill-embeddings.js"]
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: db-credentials
+                      key: DATABASE_URL
+                - name: EMBEDDING_BASE_URL
+                  value: {{ .Values.embeddings.baseUrl | quote }}
+                - name: EMBEDDING_MODEL
+                  value: {{ .Values.embeddings.model | quote }}
+                - name: EMBEDDING_DIMENSIONS
+                  value: {{ .Values.embeddings.dimensions | quote }}
+                - name: EMBEDDING_API_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.embeddings.secretName }}
+                      key: EMBEDDING_API_KEY
+                      optional: false
+                - name: EMBEDDING_BACKFILL_MAX_MESSAGES
+                  value: {{ .Values.embeddings.backfill.maxMessages | quote }}
+                - name: EMBEDDING_BACKFILL_MAX_REQUESTS
+                  value: {{ .Values.embeddings.backfill.maxRequests | quote }}
+                - name: EMBEDDING_BACKFILL_REQUEST_INTERVAL_MS
+                  value: {{ .Values.embeddings.backfill.requestIntervalMs | quote }}
+              resources:
+                {{- toYaml .Values.embeddings.backfill.resources | nindent 16 }}

@@ -18,7 +18,7 @@ export class BriefingController {
     // change because someone picked a bigger model for chatting.
     return this.briefing.build(
       accountId,
-      process.env.BRIEFING_MODEL ?? 'glm-5.3-flash',
+      process.env.BRIEFING_MODEL ?? 'z-ai/glm-5.3-flash',
     );
   }
 

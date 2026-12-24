@@ -27,6 +27,7 @@ export function disabledEmbedder(): Embedder {
   return {
     enabled: false,
     model: '',
+    dimensions: EMBEDDING_DIMENSIONS,
     embedText: fail,
     embedTexts: fail,
   };
@@ -48,6 +49,7 @@ export function keywordEmbedder(keywords: string[]): Embedder {
   return {
     enabled: true,
     model: 'fake-embedding-model',
+    dimensions: EMBEDDING_DIMENSIONS,
     embedText: async (text) => oneHot(indexOf(text)),
     embedTexts: async (texts) => texts.map((text) => oneHot(indexOf(text))),
   };

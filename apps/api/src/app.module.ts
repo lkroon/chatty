@@ -6,7 +6,7 @@ import { DbModule } from './db/db.module';
 import { ConversationsModule } from './conversations/conversations.module';
 import { ChatModule } from './chat/chat.module';
 import { SearchModule } from './search/search.module';
-import { OpencodeModule } from './opencode/opencode.module';
+import { OpenrouterModule } from './openrouter/openrouter.module';
 import { GoogleModule } from './google/google.module';
 import { BriefingModule } from './briefing/briefing.module';
 import { ProposalsModule } from './proposals/proposals.module';
@@ -21,7 +21,7 @@ import { HealthController } from './health/health.controller';
     ConversationsModule,
     ChatModule,
     SearchModule,
-    OpencodeModule,
+    OpenrouterModule,
     GoogleModule,
     BriefingModule,
     ProposalsModule,

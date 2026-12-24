@@ -199,12 +199,20 @@ describe('ConversationList', () => {
       fixture.detectChanges();
     }
 
+    it('keeps the focused search input at 16px to prevent iOS focus zoom', () => {
+      const { fixture } = setup();
+      const input = (fixture.nativeElement as HTMLElement).querySelector<HTMLInputElement>('input.search')!;
+      input.focus();
+      expect(getComputedStyle(input).fontSize).toBe('16px');
+    });
+
     it('renders hits in place of conversations while a query is active', () => {
       const { fixture } = setup();
       typeQuery(fixture, 'meaning');
       const el = fixture.nativeElement as HTMLElement;
       expect(el.textContent).toContain('Search hit title');
       expect(el.textContent).toContain('the meaning of life');
+    expect(el.querySelector('.hit-score')).toBeNull();
       // The paginated conversation list (and its rows) is hidden, not merged
       // into the hits.
       expect(el.querySelectorAll('li .title').length).toBe(1);
@@ -235,6 +243,22 @@ describe('ConversationList', () => {
       typeQuery(fixture, 'meaning');
       intersect(FakeIntersectionObserver.instances.at(-1)!, true);
       expect(spy).not.toHaveBeenCalled();
+    });
+
+    it('prioritizes search errors over hits, searching, and the empty state', () => {
+      const { fixture, store } = setup();
+      store.searchQuery.set('meaning');
+      store.searchHits.set(api.searchHits);
+      store.isSearching.set(true);
+      store.searchError.set('Search is unavailable or still indexing. Please try again later.');
+      fixture.detectChanges();
+      const el = fixture.nativeElement as HTMLElement;
+      expect(el.textContent).toContain(
+        'Search is unavailable or still indexing. Please try again later.',
+      );
+      expect(el.textContent).not.toContain('Search hit title');
+      expect(el.textContent).not.toContain('Searching…');
+      expect(el.textContent).not.toContain('No matching messages.');
     });
 
     it('shows the empty state for a query with no hits', () => {

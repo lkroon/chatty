@@ -8,10 +8,10 @@ import type {
 import type { UsageService } from '@contracts/usage-service';
 import { CONVERSATION_STORE, ConversationStore } from './conversation-store';
 import { USAGE_SERVICE } from './in-memory-usage-service';
-import { isToolCapableModel } from './tool-capable-models';
-import { OpencodeService } from '../opencode/opencode.service';
-import { OpencodeUpstreamError } from '../opencode/opencode-client.types';
-import type { OpencodeMessage } from '../opencode/opencode-client.types';
+import { isWebSearchEnabled } from './tool-capable-models';
+import { OpenrouterService } from '../openrouter/openrouter.service';
+import { OpenrouterUpstreamError } from '../openrouter/openrouter-client.types';
+import type { OpenrouterMessage } from '../openrouter/openrouter-client.types';
 import {
   TOOL_RUNTIME,
   ToolRuntime,
@@ -39,9 +39,9 @@ function provisionalLabel(name: string): string {
 }
 
 /**
- * Wave 1.5: web search/fetch are model-driven tools, only offered when
- * WEB_SEARCH_ENABLED and the model is in TOOL_CAPABLE_MODELS. When tools
- * aren't offered this exchange, the prompt is just the first sentence.
+ * Wave 1.5: web search/fetch are model-driven tools, offered when
+ * WEB_SEARCH_ENABLED is true. When tools aren't offered this exchange, the
+ * prompt is just the first sentence.
  *
  * Wave 2 adds the paragraph about proposals. It is not decoration: a model
  * that thinks `create_calendar_event` created something writes "I've added
@@ -104,13 +104,13 @@ export class ChatService {
     @Inject(CONVERSATION_STORE)
     private readonly conversationStore: ConversationStore,
     @Inject(USAGE_SERVICE) private readonly usageService: UsageService,
-    private readonly opencodeService: OpencodeService,
+    private readonly openrouterService: OpenrouterService,
     @Inject(TOOL_RUNTIME) private readonly toolRuntime: ToolRuntime,
     private readonly taskLists: TaskListsService,
   ) {}
 
   isKnownModel(model: string): boolean {
-    return this.opencodeService.getModels().some((candidate) => candidate.id === model);
+    return this.openrouterService.getModels().some((candidate) => candidate.id === model);
   }
 
   async run(
@@ -158,7 +158,7 @@ export class ChatService {
     const chips: ToolCallChip[] = [];
     let totalCost: number | null = null;
 
-    const toolsOffered = isToolCapableModel(body.model);
+    const toolsOffered = isWebSearchEnabled();
     // The runtime is the authority on what is offered — it decides from the
     // env flag and from whether a proposal port was wired at bootstrap — so
     // the prompt can never promise a tool the model was not given.
@@ -190,7 +190,7 @@ export class ChatService {
         ? await this.taskLists.titlesForPrompt(Number(accountId))
         : [];
 
-      const messages: OpencodeMessage[] = [
+      const messages: OpenrouterMessage[] = [
         {
           role: 'system',
           content: buildSystemPrompt(toolsOffered, proposalToolsOffered, listTitles),
@@ -218,10 +218,9 @@ export class ChatService {
         let finishReason: string | null = null;
         let toolCalls: { id: string; name: string; arguments: string }[] = [];
 
-        for await (const chunk of this.opencodeService.streamChatCompletion({
+        for await (const chunk of this.openrouterService.streamChatCompletion({
           model: body.model,
           messages,
-          sessionId: conversationId,
           tools: sendTools ? this.toolRuntime.definitions() : undefined,
           signal,
         })) {
@@ -326,12 +325,12 @@ export class ChatService {
     } catch (err) {
       if (signal.aborted) {
         aborted = true;
-      } else if (err instanceof OpencodeUpstreamError) {
+      } else if (err instanceof OpenrouterUpstreamError) {
         // The user-facing message stays a fixed string per status; the
         // upstream's own words go to the log, where they are the only clue
         // to a 4xx that is about the request rather than the account.
         this.logger.error(
-          `OpenCode upstream ${err.status}: ${err.body ?? '<no body>'}`,
+          `OpenRouter upstream ${err.status}: ${err.body ?? '<no body>'}`,
         );
         if (err.status === 429) {
           emit({
@@ -354,7 +353,7 @@ export class ChatService {
         }
       } else {
         this.logger.error(
-          'Unexpected error streaming from OpenCode',
+          'Unexpected error streaming from OpenRouter',
           err as Error,
         );
         emit({
