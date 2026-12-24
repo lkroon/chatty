@@ -27,7 +27,15 @@ describe('OpenrouterService model caching', () => {
       hits += 1;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
-        JSON.stringify({ data: [{ id: 'glm-5.3' }, { id: 'qwen-3.5' }] }),
+        JSON.stringify({
+          data: [
+            { id: 'glm-5.3', architecture: { input_modalities: ['text'] } },
+            {
+              id: 'qwen-3.5',
+              architecture: { input_modalities: ['text', 'image'] },
+            },
+          ],
+        }),
       );
     });
 
@@ -41,7 +49,12 @@ describe('OpenrouterService model caching', () => {
 
       expect(service.getModels()).toEqual([
         { id: 'glm-5.3', label: 'glm-5.3', family: 'glm-5.3' },
-        { id: 'qwen-3.5', label: 'qwen-3.5', family: 'qwen-3.5' },
+        {
+          id: 'qwen-3.5',
+          label: 'qwen-3.5',
+          family: 'qwen-3.5',
+          imageCapable: true,
+        },
       ]);
       expect(hits).toBe(1);
 

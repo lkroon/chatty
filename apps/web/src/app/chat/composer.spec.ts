@@ -60,7 +60,7 @@ describe('Composer', () => {
     fixture = TestBed.createComponent(Composer);
     fixture.detectChanges();
     store = TestBed.inject(ChatStore);
-    spyOn(store, 'send');
+    spyOn(store, 'send').and.returnValue(true);
   });
 
   function setPointer(kind: 'fine' | 'coarse'): void {
@@ -75,6 +75,28 @@ describe('Composer', () => {
     );
   }
 
+  async function selectImages(files: File[]): Promise<void> {
+    const input: HTMLInputElement = fixture.nativeElement.querySelector('input[type="file"]');
+    Object.defineProperty(input, 'files', { value: files, configurable: true });
+    input.dispatchEvent(new Event('change'));
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      fixture.detectChanges();
+      const element: HTMLElement = fixture.nativeElement;
+      if (element.querySelector('.preview') || element.querySelector('.image-error')) {
+        return;
+      }
+    }
+    throw new Error('image selection did not settle');
+  }
+
+  function pngFile(name = 'pixel.png'): File {
+    const base64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const bytes = Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
+    return new File([bytes], name, { type: 'image/png' });
+  }
+
   it('sends on Enter with a fine pointer (desktop)', () => {
     setPointer('fine');
     const textarea: HTMLTextAreaElement = fixture.nativeElement.querySelector('textarea');
@@ -85,7 +107,7 @@ describe('Composer', () => {
     const event = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true });
     textarea.dispatchEvent(event);
 
-    expect(store.send).toHaveBeenCalledWith('hello');
+    expect(store.send).toHaveBeenCalledWith('hello', []);
   });
 
   it('does not send on Shift+Enter — inserts a newline instead', () => {
@@ -111,7 +133,7 @@ describe('Composer', () => {
     const event = new KeyboardEvent('keydown', { key: 'Enter', cancelable: true });
     textarea.dispatchEvent(event);
 
-    expect(store.send).toHaveBeenCalledWith('hello');
+    expect(store.send).toHaveBeenCalledWith('hello', []);
   });
 
   it('does not send mid-composition — an IME Enter accepts a candidate', () => {
@@ -145,6 +167,45 @@ describe('Composer', () => {
     const form: HTMLFormElement = fixture.nativeElement.querySelector('form.composer');
     form.dispatchEvent(new Event('submit', { cancelable: true }));
 
-    expect(store.send).toHaveBeenCalledWith('hello');
+    expect(store.send).toHaveBeenCalledWith('hello', []);
+  });
+
+  it('sends an image-only prompt from the file picker', async () => {
+    await selectImages([pngFile()]);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.preview img')).not.toBeNull();
+
+    const form: HTMLFormElement = fixture.nativeElement.querySelector('form.composer');
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    fixture.detectChanges();
+
+    expect(store.send).toHaveBeenCalledWith('', [jasmine.objectContaining({ name: 'pixel.png' })]);
+    expect(fixture.nativeElement.querySelector('.preview')).toBeNull();
+  });
+
+  it('rejects a selection that exceeds the image count limit', async () => {
+    await selectImages([pngFile('1.png'), pngFile('2.png'), pngFile('3.png'), pngFile('4.png')]);
+
+    expect(fixture.nativeElement.querySelector('.image-error')?.textContent).toContain(
+      'up to 3 images',
+    );
+    expect(fixture.nativeElement.querySelector('.preview')).toBeNull();
+    expect(store.send).not.toHaveBeenCalled();
+  });
+
+  it('preserves the draft and images when the store rejects the send', async () => {
+    (store.send as jasmine.Spy).and.returnValue(false);
+    await selectImages([pngFile()]);
+    const textarea: HTMLTextAreaElement = fixture.nativeElement.querySelector('textarea');
+    textarea.value = 'keep this';
+    textarea.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+
+    const form: HTMLFormElement = fixture.nativeElement.querySelector('form.composer');
+    form.dispatchEvent(new Event('submit', { cancelable: true }));
+    fixture.detectChanges();
+
+    expect(textarea.value).toBe('keep this');
+    expect(fixture.nativeElement.querySelector('.preview')).not.toBeNull();
   });
 });

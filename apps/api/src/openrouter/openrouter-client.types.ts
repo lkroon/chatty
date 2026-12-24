@@ -6,14 +6,26 @@ export interface OpenrouterToolCall {
   function: { name: string; arguments: string };
 }
 
-export interface OpenrouterMessage {
-  role: 'user' | 'assistant' | 'system' | 'tool';
-  content: string;
-  /** Assistant messages that requested tools echo these back verbatim on the next round. */
+export type OpenrouterContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string; detail?: string } };
+
+interface OpenrouterMessageBase {
   tool_calls?: OpenrouterToolCall[];
-  /** Set on a `role: 'tool'` message — the id of the call this message answers. */
   tool_call_id?: string;
 }
+
+export type OpenrouterMessage = OpenrouterMessageBase &
+  (
+    | {
+        role: 'user';
+        content: string | OpenrouterContentPart[];
+      }
+    | {
+        role: 'assistant' | 'system' | 'tool';
+        content: string;
+      }
+  );
 
 export interface OpenrouterChatCompletionParams {
   model: string;

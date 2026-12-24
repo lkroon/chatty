@@ -11,6 +11,16 @@ import type {
   SearchHit,
 } from '@contracts';
 
+export class ChatApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = 'ChatApiError';
+  }
+}
+
 /**
  * Port for everything the chat UI needs from the backend. The chat shell
  * provides the concrete implementation at the component level; everything

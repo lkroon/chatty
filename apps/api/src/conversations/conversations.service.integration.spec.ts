@@ -8,7 +8,11 @@ import {
   startTestPostgres,
   TestPostgres,
 } from '../db/test-postgres';
-import { EMBEDDING_DIMENSIONS, keywordEmbedder, oneHot } from '../embeddings/fake-embedder';
+import {
+  EMBEDDING_DIMENSIONS,
+  keywordEmbedder,
+  oneHot,
+} from '../embeddings/fake-embedder';
 import type { Embedder } from '../embeddings/embeddings.service';
 import { toVectorLiteral } from '../search/vector-literal';
 import { ConversationsService } from './conversations.service';
@@ -137,6 +141,31 @@ describeIfDocker('ConversationsService (integration)', () => {
     expect(assistantMsg.finishReason).toBeNull();
   });
 
+  it('persists image count without image bytes and returns it for replay placeholders', async () => {
+    const result = await service.startExchange({
+      accountId: String(accountAId),
+      model: 'vision',
+      userContent: '',
+      imageCount: 2,
+    });
+
+    const detail = await service.getDetailForAccount(
+      String(accountAId),
+      result.conversationId,
+    );
+    expect(detail.title).toBe('Images');
+    expect(detail.messages[0].imageCount).toBe(2);
+    expect(detail.messages[0].content).toBe('');
+    expect(detail.messages[1].imageCount).toBeUndefined();
+    expect(JSON.stringify(detail)).not.toContain('data:image');
+
+    const { rows } = await pool.query<{ image_count: number }>(
+      'SELECT image_count FROM messages WHERE id = $1',
+      [result.userMessageId],
+    );
+    expect(rows[0].image_count).toBe(2);
+  });
+
   it('keeps insertion order when messages share the same timestamp', async () => {
     const result = await service.startExchange({
       accountId: String(accountAId),
@@ -206,7 +235,7 @@ describeIfDocker('ConversationsService (integration)', () => {
     expect(detail.messages.length).toBe(2);
   });
 
-  it('returns history for the account without the current assistant placeholder', async () => {
+  it('returns history for the account without either current exchange message', async () => {
     const first = await service.startExchange({
       accountId: String(accountAId),
       model: 'm',
@@ -228,13 +257,12 @@ describeIfDocker('ConversationsService (integration)', () => {
     const history = await service.getHistory({
       accountId: String(accountAId),
       conversationId: first.conversationId,
-      excludeMessageId: second.assistantMessageId,
+      excludeMessageIds: [second.userMessageId, second.assistantMessageId],
     });
 
     expect(history).toEqual([
       { role: 'user', content: 'hello' },
       { role: 'assistant', content: 'hi' },
-      { role: 'user', content: 'follow up' },
     ]);
   });
 
@@ -347,10 +375,10 @@ describeIfDocker('ConversationsService (integration)', () => {
       );
     }
     // Newest overall — but account B's row must never surface in A's pages.
-    await pool.query(
-      'UPDATE conversations SET updated_at = $1 WHERE id = $2',
-      [new Date(Date.UTC(2026, 0, 2, 12, 0, 0)), other.conversationId],
-    );
+    await pool.query('UPDATE conversations SET updated_at = $1 WHERE id = $2', [
+      new Date(Date.UTC(2026, 0, 2, 12, 0, 0)),
+      other.conversationId,
+    ]);
 
     const seen: string[] = [];
     const pageSizes: number[] = [];

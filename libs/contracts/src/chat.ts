@@ -1,11 +1,19 @@
 import type { ProposalCard } from './proposal';
 
+export const MAX_CHAT_IMAGE_COUNT = 3;
+export const MAX_CHAT_IMAGE_BYTES = 5 * 1024 * 1024;
+export const MAX_CHAT_TOTAL_IMAGE_BYTES = 10 * 1024 * 1024;
+export const MAX_CHAT_IMAGE_DIMENSION = 2048;
+export const MAX_CHAT_IMAGE_PIXELS = 4_200_000;
+export const CHAT_JSON_BODY_LIMIT = '16mb';
+
 /** Request body of `POST /api/chat`. */
 export interface ChatRequest {
   conversationId?: string;
   model: string;
   content: string;
   requestId?: string;
+  images?: string[];
 }
 
 export interface ChatRunStatus {

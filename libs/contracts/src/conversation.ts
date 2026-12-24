@@ -21,6 +21,7 @@ export interface Message {
   content: string;
   createdAt: string;
   finishReason: string | null;
+  imageCount?: number;
   /**
    * Wave 1.5: the tool calls the assistant made while producing this
    * message, in `ordinal` order. Absent (not an empty array) for a

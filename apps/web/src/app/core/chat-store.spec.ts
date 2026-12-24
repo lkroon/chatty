@@ -13,7 +13,7 @@ import type {
   SearchHit,
 } from '@contracts';
 
-import { CHAT_API, ChatApi } from './chat-api';
+import { CHAT_API, ChatApi, ChatApiError } from './chat-api';
 import { ChatStore } from './chat-store';
 import { testProposalCard } from './test-proposal';
 
@@ -53,7 +53,8 @@ class FakeChatApi implements ChatApi {
   }
   listConversationPage() {
     return of(this.conversationPage);
-  }  getConversation() {
+  }
+  getConversation() {
     return of(this.detail);
   }
   /** Last query received; readable by tests. */
@@ -74,9 +75,7 @@ class FakeChatApi implements ChatApi {
   }
   cancelChatRun(requestId: string) {
     this.cancelledRunIds.push(requestId);
-    return this.failCancellation
-      ? throwError(() => new Error('cancel failed'))
-      : of(undefined);
+    return this.failCancellation ? throwError(() => new Error('cancel failed')) : of(undefined);
   }
   acknowledgeChatRun(requestId: string) {
     this.acknowledgedRunIds.push(requestId);
@@ -124,6 +123,12 @@ describe('ChatStore', () => {
     store.detachStreaming();
     sessionStorage.removeItem('chatty-active-chat-run');
   });
+
+  function enableImageModel(): void {
+    store.models.update((models) =>
+      models.map((model) => (model.id === 'model-a' ? { ...model, imageCapable: true } : model)),
+    );
+  }
 
   it('loads models and conversations on construction', () => {
     expect(store.models()).toEqual(api.models);
@@ -462,6 +467,173 @@ describe('ChatStore', () => {
     });
   });
 
+  it('rejects images for an unsupported model without dispatching or adding a message', () => {
+    const before = store.messages().length;
+    const requestCount = api.chatRequests.length;
+    const accepted = store.send('hello', [
+      { dataUrl: 'data:image/png;base64,AAAA', name: 'one.png' },
+    ]);
+
+    expect(accepted).toBeFalse();
+    expect(api.chatRequests.length).toBe(requestCount);
+    expect(store.messages().length).toBe(before);
+    expect(store.error()).toContain('Images are not supported by Model A');
+  });
+
+  it('sends requestId and images together and resolves to the persisted placeholder', () => {
+    enableImageModel();
+    const attachments = [
+      { dataUrl: 'data:image/png;base64,AAAA', name: 'one.png' },
+      { dataUrl: 'data:image/png;base64,BBBB', name: 'two.png' },
+    ];
+
+    expect(store.send('', attachments)).toBeTrue();
+    expect(api.chatRequests[0]).toEqual(
+      jasmine.objectContaining({
+        model: 'model-a',
+        content: '',
+        requestId: jasmine.any(String),
+        images: attachments.map((image) => image.dataUrl),
+      }),
+    );
+    expect(store.messages().at(-1)).toEqual(
+      jasmine.objectContaining({ imageCount: 2, localImages: attachments }),
+    );
+
+    api.chatEvents$.next({ type: 'meta', conversationId: 'c1', messageId: 'm2' });
+    api.detail = {
+      id: 'c1',
+      title: 'First',
+      messages: [
+        {
+          id: 'user-1',
+          role: 'user',
+          content: '',
+          createdAt: 'now',
+          finishReason: null,
+          imageCount: 2,
+        },
+        { id: 'm2', role: 'assistant', content: 'done', createdAt: 'now', finishReason: null },
+      ],
+    };
+    api.chatEvents$.next({ type: 'done', finishReason: 'stop' });
+
+    expect(store.messages()).toEqual(api.detail.messages);
+    expect(store.messages()[0].localImages).toBeUndefined();
+    expect(store.messages()[0].imageCount).toBe(2);
+    expect(store.send('next turn')).toBeTrue();
+    expect(api.chatRequests[1].images).toBeUndefined();
+  });
+
+  it('retains local images while detached and releases them after recovery', () => {
+    enableImageModel();
+    store.send('', [{ dataUrl: 'data:image/png;base64,AAAA', name: 'one.png' }]);
+    const requestId = api.chatRequests[0].requestId!;
+    api.chatEvents$.next({ type: 'meta', conversationId: 'c1', messageId: 'm2' });
+
+    store.detachStreaming();
+    expect(store.messages()[0].localImages?.length).toBe(1);
+    expect(store.isStreaming()).toBeTrue();
+
+    api.detail = {
+      id: 'c1',
+      title: 'First',
+      messages: [
+        {
+          id: 'user-1',
+          role: 'user',
+          content: '',
+          createdAt: 'now',
+          finishReason: null,
+          imageCount: 1,
+        },
+      ],
+    };
+    api.runStatus = { requestId, status: 'done', conversationId: 'c1', message: null };
+    store.resumeStreaming();
+
+    expect(api.chatRequests.length).toBe(1);
+    expect(store.messages()).toEqual(api.detail.messages);
+    expect(store.messages()[0].localImages).toBeUndefined();
+  });
+
+  it('fails immediately on a definite HTTP rejection and discards the unconfirmed image', () => {
+    enableImageModel();
+    store.send('', [{ dataUrl: 'data:image/png;base64,AAAA', name: 'one.png' }]);
+
+    api.chatEvents$.error(new ChatApiError('invalid image', 400));
+
+    expect(store.messages().length).toBe(0);
+    expect(store.isStreaming()).toBeFalse();
+    expect(store.error()).toBe('invalid image');
+    expect(sessionStorage.getItem('chatty-active-chat-run')).toBeNull();
+  });
+
+  it('recovers an interrupted image run instead of treating it as a definite rejection', () => {
+    enableImageModel();
+    store.send('', [{ dataUrl: 'data:image/png;base64,AAAA', name: 'one.png' }]);
+    const requestId = api.chatRequests[0].requestId!;
+
+    api.chatEvents$.complete();
+    expect(store.isStreaming()).toBeTrue();
+    expect(store.messages()[0].localImages?.length).toBe(1);
+
+    api.runStatus = { requestId, status: 'error', conversationId: null, message: 'failed' };
+    store.resumeStreaming();
+
+    expect(store.messages().length).toBe(0);
+    expect(store.isStreaming()).toBeFalse();
+    expect(store.error()).toBe('failed');
+  });
+
+  it('uses the persisted placeholder when a confirmed image turn errors', () => {
+    enableImageModel();
+    store.send('', [{ dataUrl: 'data:image/png;base64,AAAA', name: 'one.png' }]);
+    api.chatEvents$.next({ type: 'meta', conversationId: 'c1', messageId: 'm2' });
+    api.detail = {
+      id: 'c1',
+      title: 'First',
+      messages: [
+        {
+          id: 'user-1',
+          role: 'user',
+          content: '',
+          createdAt: 'now',
+          finishReason: null,
+          imageCount: 1,
+        },
+      ],
+    };
+
+    api.chatEvents$.next({ type: 'error', code: 'UPSTREAM', message: 'upstream failed' });
+
+    expect(store.messages()).toEqual(api.detail.messages);
+    expect(store.messages()[0].localImages).toBeUndefined();
+    expect(store.messages()[0].imageCount).toBe(1);
+    expect(store.error()).toBe('upstream failed');
+  });
+
+  it('discards an unconfirmed image when cancelled before meta', () => {
+    enableImageModel();
+    store.send('', [{ dataUrl: 'data:image/png;base64,AAAA', name: 'one.png' }]);
+
+    store.cancelStreaming();
+
+    expect(store.messages().length).toBe(0);
+  });
+
+  it('releases local bytes but retains count when cancelled after meta', () => {
+    enableImageModel();
+    store.send('', [{ dataUrl: 'data:image/png;base64,AAAA', name: 'one.png' }]);
+    api.chatEvents$.next({ type: 'meta', conversationId: 'c1', messageId: 'm2' });
+
+    store.cancelStreaming();
+
+    expect(store.messages().length).toBe(1);
+    expect(store.messages()[0].imageCount).toBe(1);
+    expect(store.messages()[0].localImages).toBeUndefined();
+  });
+
   it('streams deltas progressively and finalizes into a message on done', () => {
     store.send('hello');
     expect(store.isStreaming()).toBeTrue();
@@ -530,7 +702,13 @@ describe('ChatStore', () => {
         id: 'c1',
         title: 'First',
         messages: [
-          { id: 'm2', role: 'assistant', content: 'finished', createdAt: 'now', finishReason: null },
+          {
+            id: 'm2',
+            role: 'assistant',
+            content: 'finished',
+            createdAt: 'now',
+            finishReason: null,
+          },
         ],
       };
       api.runStatus = { requestId, status: 'done', conversationId: 'c1', message: null };
@@ -566,7 +744,13 @@ describe('ChatStore', () => {
       title: 'First',
       messages: [
         { id: 'm1', role: 'user', content: 'hello', createdAt: 'now', finishReason: null },
-        { id: 'm2', role: 'assistant', content: 'complete answer', createdAt: 'now', finishReason: null },
+        {
+          id: 'm2',
+          role: 'assistant',
+          content: 'complete answer',
+          createdAt: 'now',
+          finishReason: null,
+        },
       ],
     };
     api.runStatus = { requestId, status: 'done', conversationId: 'c1', message: null };

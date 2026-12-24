@@ -64,6 +64,13 @@
       "when": 1793203200000,
       "tag": "0008_embedding_backfill_metadata",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1798148634299,
+      "tag": "0009_message_image_count",
+      "breakpoints": true
     }
   ]
 }

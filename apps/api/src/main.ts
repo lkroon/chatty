@@ -5,9 +5,11 @@ import * as session from 'express-session';
 import * as ConnectPgSimple from 'connect-pg-simple';
 import { AppModule } from './app.module';
 import { pgPool } from './auth/pg-pool';
+import { CHAT_JSON_BODY_LIMIT } from '@contracts/chat';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  app.useBodyParser('json', { limit: CHAT_JSON_BODY_LIMIT });
 
   // Must run BEFORE the session middleware below: the app sits behind the
   // cluster's reverse proxy, so Express needs to trust its X-Forwarded-*

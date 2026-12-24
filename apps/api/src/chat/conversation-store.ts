@@ -13,6 +13,7 @@ import type { ToolCallChip } from '@contracts/chat';
 export interface ConversationHistoryMessage {
   role: 'user' | 'assistant';
   content: string;
+  imageCount?: number;
 }
 
 export interface ConversationStore {
@@ -29,7 +30,12 @@ export interface ConversationStore {
     conversationId?: string;
     model: string;
     userContent: string;
-  }): Promise<{ conversationId: string; assistantMessageId: string }>;
+    imageCount?: number;
+  }): Promise<{
+    conversationId: string;
+    assistantMessageId: string;
+    userMessageId: string;
+  }>;
 
   /**
    * Returns the stored conversation history, excluding the assistant
@@ -38,7 +44,7 @@ export interface ConversationStore {
   getHistory(input: {
     accountId: string;
     conversationId: string;
-    excludeMessageId: string;
+    excludeMessageIds: string[];
   }): Promise<ConversationHistoryMessage[]>;
 
   /**

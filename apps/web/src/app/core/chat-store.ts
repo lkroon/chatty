@@ -1,17 +1,20 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
 import { Observable, Subscription } from 'rxjs';
-import type {
-  ChatEvent,
-  ChatRunStatus,
-  ConversationListItem,
-  Message,
-  Model,
-  ProposalCard,
-  SearchHit,
-  ToolCallChip,
+import {
+  MAX_CHAT_IMAGE_COUNT,
+  MAX_CHAT_TOTAL_IMAGE_BYTES,
+  type ChatEvent,
+  type ChatRunStatus,
+  type ConversationListItem,
+  type Model,
+  type ProposalCard,
+  type SearchHit,
+  type ToolCallChip,
 } from '@contracts';
 
-import { CHAT_API } from './chat-api';
+import { CHAT_API, ChatApiError } from './chat-api';
+import type { ChatImageAttachment, ChatMessage } from './chat-message';
+import { imageDataUrlBytes } from './image-attachments';
 
 /**
  * Holds an *explicit* model choice only — nothing else ever writes it.
@@ -70,9 +73,7 @@ export class ChatStore {
   readonly conversationsCursor = signal<string | null>(null);
   /** True while the next page is in flight; load-more double-fire guard. */
   readonly isLoadingMore = signal(false);
-  readonly hasMoreConversations = computed(
-    () => this.conversationsCursor() !== null,
-  );
+  readonly hasMoreConversations = computed(() => this.conversationsCursor() !== null);
   readonly activeConversationId = signal<string | null>(null);
   readonly isLoadingConversation = signal(false);
 
@@ -85,7 +86,7 @@ export class ChatStore {
   /** True while a non-empty query is in the box — the sidebar swaps lists on it. */
   readonly isSearchActive = computed(() => this.searchQuery().trim() !== '');
 
-  readonly messages = signal<Message[]>([]);
+  readonly messages = signal<ChatMessage[]>([]);
   readonly streamingText = signal('');
   readonly isStreaming = signal(false);
   /** Chips for the tool calls made so far this exchange, in call order. */
@@ -344,10 +345,30 @@ export class ChatStore {
     });
   }
 
-  send(content: string): void {
+  send(content: string, images: readonly ChatImageAttachment[] = []): boolean {
     const trimmed = content.trim();
-    if (!trimmed || this.isStreaming() || !this.selectedModelId()) {
-      return;
+    const modelId = this.selectedModelId();
+    const snapshot = images.map((image) => ({ ...image }));
+    if ((!trimmed && snapshot.length === 0) || this.isStreaming() || !modelId) {
+      return false;
+    }
+    if (snapshot.length > MAX_CHAT_IMAGE_COUNT) {
+      this.error.set(`You can attach up to ${MAX_CHAT_IMAGE_COUNT} images.`);
+      return false;
+    }
+    if (
+      snapshot.reduce((total, image) => total + imageDataUrlBytes(image.dataUrl), 0) >
+      MAX_CHAT_TOTAL_IMAGE_BYTES
+    ) {
+      this.error.set('Images must be at most 10 MB in total.');
+      return false;
+    }
+    const selectedModel = this.models().find((model) => model.id === modelId);
+    if (snapshot.length > 0 && selectedModel?.imageCapable !== true) {
+      this.error.set(
+        `Images are not supported by ${selectedModel?.label ?? modelId}. Remove the images or choose a compatible model.`,
+      );
+      return false;
     }
     this.detachStreaming();
     const requestId = crypto.randomUUID();
@@ -362,12 +383,14 @@ export class ChatStore {
     this.missingRunPolls = 0;
     this.error.set(null);
 
-    const userMessage: Message = {
+    this.clearLocalImages();
+    const userMessage: ChatMessage = {
       id: `local-${Date.now()}`,
       role: 'user',
       content: trimmed,
       createdAt: new Date().toISOString(),
       finishReason: null,
+      ...(snapshot.length > 0 ? { imageCount: snapshot.length, localImages: snapshot } : {}),
     };
     this.messages.update((msgs) => [...msgs, userMessage]);
     this.streamingText.set('');
@@ -378,19 +401,21 @@ export class ChatStore {
     this.streamSub = this.api
       .sendChat({
         conversationId: this.activeConversationId() ?? undefined,
-        model: this.selectedModelId(),
+        model: modelId,
         content: trimmed,
         requestId,
+        ...(snapshot.length > 0 ? { images: snapshot.map((image) => image.dataUrl) } : {}),
       })
       .subscribe({
         next: (event) => this.handleEvent(event),
-        error: () => this.handleStreamInterruption(),
+        error: (error: unknown) => this.handleStreamError(error),
         complete: () => {
           if (this.isStreaming()) {
             this.handleStreamInterruption();
           }
         },
       });
+    return true;
   }
 
   detachStreaming(): void {
@@ -415,6 +440,14 @@ export class ChatStore {
       return;
     }
     this.pollRun(run.requestId, sequence);
+  }
+
+  private handleStreamError(error: unknown): void {
+    if (error instanceof ChatApiError && error.status >= 400 && error.status < 500) {
+      this.failStream(error);
+      return;
+    }
+    this.handleStreamInterruption();
   }
 
   private handleStreamInterruption(): void {
@@ -478,6 +511,8 @@ export class ChatStore {
       writeActiveRun(this.activeRun);
     }
     if (!status.conversationId) {
+      this.discardUnconfirmedImageMessage();
+      this.clearLocalImages();
       this.acknowledgeAndClear(requestId, () => {
         this.resetStreaming();
         if (status.status === 'error') {
@@ -588,17 +623,43 @@ export class ChatStore {
     removeActiveRun();
   }
 
+  private discardUnconfirmedImageMessage(): void {
+    if (this.activeRun?.conversationId) {
+      return;
+    }
+    this.messages.update((msgs) => {
+      const last = msgs.at(-1);
+      return last?.role === 'user' && last.imageCount && last.id.startsWith('local-')
+        ? msgs.slice(0, -1)
+        : msgs;
+    });
+  }
+
+  private clearLocalImages(): void {
+    this.messages.update((msgs) =>
+      msgs.map((message) =>
+        message.localImages ? { ...message, localImages: undefined } : message,
+      ),
+    );
+  }
+
   private resetStreaming(): void {
+    this.clearLocalImages();
     this.isStreaming.set(false);
     this.streamingText.set('');
     this.streamingToolCalls.set([]);
     this.streamingThinking.set(false);
   }
 
-  private failStream(): void {
+  private failStream(error?: unknown): void {
+    this.discardUnconfirmedImageMessage();
     this.clearActiveRun();
     this.resetStreaming();
-    this.error.set('Something went wrong sending that message. Please try again.');
+    this.error.set(
+      error instanceof Error && error.message
+        ? error.message
+        : 'Something went wrong sending that message. Please try again.',
+    );
   }
 
   cancelStreaming(): void {
@@ -621,6 +682,7 @@ export class ChatStore {
         this.cancelInFlight = false;
         if (this.activeRun?.requestId === requestId) {
           const errorMessage = this.activeRun.errorMessage;
+          this.discardUnconfirmedImageMessage();
           this.clearActiveRun();
           this.resetStreaming();
           this.error.set(errorMessage);

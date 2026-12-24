@@ -12,7 +12,7 @@ import type {
   SearchHit,
 } from '@contracts';
 
-import { ChatApi } from './chat-api';
+import { ChatApi, ChatApiError } from './chat-api';
 import { SseFrameParser } from './sse-frame-parser';
 
 /**
@@ -37,18 +37,15 @@ export class RealChatApi implements ChatApi {
       params.set('cursor', cursor);
     }
     const qs = params.toString();
-    return from(
-      this.getJson<ConversationPage>(`/api/conversations${qs ? `?${qs}` : ''}`),
-    );
+    return from(this.getJson<ConversationPage>(`/api/conversations${qs ? `?${qs}` : ''}`));
   }
 
   getConversation(id: string, runId?: string): Observable<ConversationDetail> {
     const query = runId ? `?run=${encodeURIComponent(runId)}` : '';
     return from(
-      this.getJson<ConversationDetail>(
-        `/api/conversations/${encodeURIComponent(id)}${query}`,
-        { cache: 'no-store' },
-      ),
+      this.getJson<ConversationDetail>(`/api/conversations/${encodeURIComponent(id)}${query}`, {
+        cache: 'no-store',
+      }),
     );
   }
 
@@ -91,8 +88,17 @@ export class RealChatApi implements ChatApi {
           subscriber.complete();
           return;
         }
-        if (!response.ok || !response.body) {
-          subscriber.error(new Error(`chat request failed (${response.status})`));
+        if (!response.ok) {
+          const payload: unknown = await response.json().catch(() => null);
+          const message =
+            payload && typeof (payload as { message?: unknown }).message === 'string'
+              ? (payload as { message: string }).message
+              : `chat request failed (${response.status})`;
+          subscriber.error(new ChatApiError(message, response.status));
+          return;
+        }
+        if (!response.body) {
+          subscriber.error(new Error('chat response had no body'));
           return;
         }
 
@@ -212,10 +218,10 @@ export class RealChatApi implements ChatApi {
   }
 
   private async getRun(requestId: string): Promise<ChatRunStatus | null> {
-    const response = await fetch(
-      `/api/chat/runs/${encodeURIComponent(requestId)}/status`,
-      { method: 'POST', cache: 'no-store' },
-    );
+    const response = await fetch(`/api/chat/runs/${encodeURIComponent(requestId)}/status`, {
+      method: 'POST',
+      cache: 'no-store',
+    });
     if (this.redirectIfUnauthenticated(response)) {
       throw new Error('authentication required');
     }
