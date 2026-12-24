@@ -60,6 +60,7 @@ export const messages = pgTable(
     content: text('content'),
     model: text('model'),
     finishReason: text('finish_reason'),
+    imageCount: integer('image_count').notNull().default(0),
     createdAt: timestamp('created_at', { withTimezone: true }).default(
       sql`now()`,
     ),
@@ -72,6 +73,10 @@ export const messages = pgTable(
   },
   (table) => [
     check('messages_role_check', sql`${table.role} in ('user','assistant')`),
+    check(
+      'messages_image_count_check',
+      sql`${table.imageCount} between 0 and 3`,
+    ),
   ],
 );
 

@@ -90,10 +90,22 @@ export class OpenrouterService implements OnModuleInit {
       return [];
     }
     return data
-      .map((entry) => entry as { id?: unknown; owned_by?: unknown })
+      .map(
+        (entry) =>
+          entry as {
+            id?: unknown;
+            owned_by?: unknown;
+            architecture?: { input_modalities?: unknown };
+          },
+      )
       .filter(
-        (entry): entry is { id: string; owned_by?: unknown } =>
-          typeof entry.id === 'string' && entry.id.length > 0,
+        (
+          entry,
+        ): entry is {
+          id: string;
+          owned_by?: unknown;
+          architecture?: { input_modalities?: unknown };
+        } => typeof entry.id === 'string' && entry.id.length > 0,
       )
       .map((entry) => ({
         id: entry.id,
@@ -102,6 +114,10 @@ export class OpenrouterService implements OnModuleInit {
           typeof entry.owned_by === 'string' && entry.owned_by.length > 0
             ? entry.owned_by
             : entry.id,
+        ...(Array.isArray(entry.architecture?.input_modalities) &&
+        entry.architecture?.input_modalities.includes('image')
+          ? { imageCapable: true }
+          : {}),
       }));
   }
 }

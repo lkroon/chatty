@@ -109,7 +109,18 @@ export class ChatService {
   ) {}
 
   isKnownModel(model: string): boolean {
-    return this.openrouterService.getModels().some((candidate) => candidate.id === model);
+    return this.openrouterService
+      .getModels()
+      .some((candidate) => candidate.id === model);
+  }
+
+  isImageCapable(model: string): boolean {
+    return this.openrouterService
+      .getModels()
+      .some(
+        (candidate) =>
+          candidate.id === model && candidate.imageCapable === true,
+      );
   }
 
   async run(
@@ -142,12 +153,13 @@ export class ChatService {
       return;
     }
 
-    const { conversationId, assistantMessageId } =
+    const { conversationId, assistantMessageId, userMessageId } =
       await this.conversationStore.startExchange({
         accountId,
         conversationId: body.conversationId,
         model: body.model,
         userContent: body.content,
+        imageCount: body.images?.length ?? 0,
       });
 
     emit({ type: 'meta', conversationId, messageId: assistantMessageId });
@@ -179,7 +191,7 @@ export class ChatService {
       const history = await this.conversationStore.getHistory({
         accountId,
         conversationId,
-        excludeMessageId: assistantMessageId,
+        excludeMessageIds: [userMessageId, assistantMessageId],
       });
 
       // Only asked for when a write tool could actually use it, and never
@@ -189,12 +201,36 @@ export class ChatService {
         ? await this.taskLists.titlesForPrompt(Number(accountId))
         : [];
 
+      const currentUserMessage: OpenrouterMessage = {
+        role: 'user',
+        content: body.images?.length
+          ? [
+              ...(body.content.trim()
+                ? [{ type: 'text' as const, text: body.content }]
+                : []),
+              ...body.images.map((url) => ({
+                type: 'image_url' as const,
+                image_url: { url, detail: 'auto' },
+              })),
+            ]
+          : body.content,
+      };
       const messages: OpenrouterMessage[] = [
         {
           role: 'system',
-          content: buildSystemPrompt(toolsOffered, proposalToolsOffered, listTitles),
+          content: buildSystemPrompt(
+            toolsOffered,
+            proposalToolsOffered,
+            listTitles,
+          ),
         },
-        ...history.map((h) => ({ role: h.role, content: h.content })),
+        ...history.flatMap((h): OpenrouterMessage[] => {
+          if (h.role === 'user' && h.imageCount && !h.content.trim()) {
+            return [];
+          }
+          return [{ role: h.role, content: h.content }];
+        }),
+        currentUserMessage,
       ];
 
       const budget = new ToolBudget();

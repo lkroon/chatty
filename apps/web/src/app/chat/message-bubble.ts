@@ -1,7 +1,7 @@
 import { Component, ViewEncapsulation, computed, input } from '@angular/core';
-import type { Message } from '@contracts';
 
 import { renderMarkdownToHtml } from '../core/markdown';
+import type { ChatMessage } from '../core/chat-message';
 
 @Component({
   selector: 'app-message-bubble',
@@ -20,7 +20,25 @@ import { renderMarkdownToHtml } from '../core/markdown';
           (click)="onContentClick($event)"
         ></div>
       } @else {
-        <div class="msg__plain">{{ message().content }}</div>
+        @if (message().localImages?.length) {
+          <div class="msg__images">
+            @for (image of message().localImages; track $index) {
+              <img [src]="image.dataUrl" [alt]="image.name" />
+            }
+          </div>
+          <span class="msg__image-note">Sent with this message only.</span>
+        } @else if (message().imageCount) {
+          <div class="msg__image-placeholder">
+            {{
+              message().imageCount === 1
+                ? 'Image attached — not retained'
+                : message().imageCount + ' images attached — not retained'
+            }}
+          </div>
+        }
+        @if (message().content) {
+          <div class="msg__plain">{{ message().content }}</div>
+        }
       }
       @if (message().finishReason === 'aborted') {
         <p class="msg__note">Stopped before finishing.</p>
@@ -80,6 +98,36 @@ import { renderMarkdownToHtml } from '../core/markdown';
 
     .msg__plain {
       white-space: pre-wrap;
+    }
+
+    .msg__images {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 0.35rem;
+      max-width: 100%;
+    }
+
+    .msg__images img {
+      display: block;
+      max-width: min(16rem, 100%);
+      max-height: 16rem;
+      object-fit: contain;
+      border-radius: var(--oc-r);
+    }
+
+    .msg__image-note {
+      color: var(--oc-text-muted);
+      font-size: 0.72rem;
+    }
+
+    .msg__image-placeholder {
+      padding: 0.45rem 0.7rem;
+      border: 1px dashed var(--oc-border);
+      border-radius: var(--oc-r);
+      background: var(--oc-surface-2);
+      color: var(--oc-text-muted);
+      font-size: 0.82rem;
     }
 
     .msg__note {
@@ -152,7 +200,7 @@ import { renderMarkdownToHtml } from '../core/markdown';
   `,
 })
 export class MessageBubble {
-  readonly message = input.required<Message>();
+  readonly message = input.required<ChatMessage>();
 
   protected readonly renderedHtml = computed(() =>
     this.message().role === 'assistant' ? renderMarkdownToHtml(this.message().content) : '',

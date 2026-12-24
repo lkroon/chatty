@@ -181,7 +181,7 @@ describe('OpenrouterClient (against a real fake-upstream HTTP server)', () => {
     }
   });
 
-  it('sends the Authorization header and the request body the upstream documents', async () => {
+  it('sends the Authorization header and the multimodal request body the upstream documents', async () => {
     let capturedAuth: string | undefined;
     let capturedBody = '';
     const fake = await startFakeUpstream((req, res) => {
@@ -198,14 +198,42 @@ describe('OpenrouterClient (against a real fake-upstream HTTP server)', () => {
       const client = new OpenrouterClient(fake.baseUrl, 'secret-key');
       for await (const chunk of client.streamChatCompletion({
         model: 'glm-5.3',
-        messages: [{ role: 'user', content: 'hi' }],
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'describe' },
+              {
+                type: 'image_url',
+                image_url: {
+                  url: 'data:image/png;base64,AAAA',
+                  detail: 'auto',
+                },
+              },
+            ],
+          },
+        ],
       })) {
         expect(chunk).toBeDefined();
       }
       expect(capturedAuth).toBe('Bearer secret-key');
       expect(JSON.parse(capturedBody)).toEqual({
         model: 'glm-5.3',
-        messages: [{ role: 'user', content: 'hi' }],
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: 'describe' },
+              {
+                type: 'image_url',
+                image_url: {
+                  url: 'data:image/png;base64,AAAA',
+                  detail: 'auto',
+                },
+              },
+            ],
+          },
+        ],
         stream: true,
         stream_options: { include_usage: true },
       });

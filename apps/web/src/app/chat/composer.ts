@@ -1,6 +1,9 @@
 import { Component, ElementRef, inject, signal, viewChild } from '@angular/core';
+import { MAX_CHAT_IMAGE_COUNT, MAX_CHAT_TOTAL_IMAGE_BYTES } from '@contracts';
 
 import { ChatStore } from '../core/chat-store';
+import type { ChatImageAttachment } from '../core/chat-message';
+import { fileToChatImage, imageDataUrlBytes } from '../core/image-attachments';
 
 const MAX_TEXTAREA_HEIGHT_PX = 200;
 
@@ -9,6 +12,40 @@ const MAX_TEXTAREA_HEIGHT_PX = 200;
   imports: [],
   template: `
     <form class="composer" (submit)="onSubmit($event)">
+      @if (images().length > 0) {
+        <div class="previews">
+          @for (image of images(); track $index) {
+            <div class="preview">
+              <img [src]="image.dataUrl" [alt]="image.name" />
+              <button
+                type="button"
+                class="remove-image"
+                (click)="removeImage($index)"
+                [attr.aria-label]="'Remove ' + image.name"
+              >
+                ×
+              </button>
+            </div>
+          }
+        </div>
+      }
+      <input
+        #fileInput
+        class="file-input"
+        type="file"
+        accept="image/*"
+        multiple
+        (change)="onFilesSelected($event)"
+      />
+      <button
+        type="button"
+        class="round-btn attach-btn"
+        (click)="fileInput.click()"
+        [disabled]="isProcessingImages() || store.isStreaming() || images().length >= maxImages"
+        aria-label="Attach images"
+      >
+        +
+      </button>
       <textarea
         #textareaEl
         name="message"
@@ -32,17 +69,28 @@ const MAX_TEXTAREA_HEIGHT_PX = 200;
         <button
           type="submit"
           class="round-btn send-btn"
-          [disabled]="!draft().trim() || !store.selectedModelId()"
+          [disabled]="
+            (!draft().trim() && images().length === 0) ||
+            isProcessingImages() ||
+            !store.selectedModelId()
+          "
           aria-label="Send"
         >
           <svg viewBox="0 0 20 20" fill="currentColor"><path d="M3 10l13-7-4 7 4 7-13-7z" /></svg>
         </button>
+      }
+      @if (isProcessingImages()) {
+        <p class="image-status" role="status">Processing images…</p>
+      }
+      @if (imageError(); as error) {
+        <p class="image-error" role="alert">{{ error }}</p>
       }
     </form>
   `,
   styles: `
     .composer {
       display: flex;
+      flex-wrap: wrap;
       align-items: flex-end;
       gap: 0.5rem;
       padding: 0.5rem 0.7rem;
@@ -52,6 +100,68 @@ const MAX_TEXTAREA_HEIGHT_PX = 200;
       border-top: 1px solid var(--oc-border);
       background: var(--oc-surface);
       box-sizing: border-box;
+    }
+
+    .file-input {
+      display: none;
+    }
+
+    .previews {
+      display: flex;
+      flex: 1 0 100%;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      padding-bottom: 0.25rem;
+    }
+
+    .preview {
+      position: relative;
+      width: 4.5rem;
+      height: 4.5rem;
+    }
+
+    .preview img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      border-radius: var(--oc-r);
+      border: 1px solid var(--oc-border);
+    }
+
+    .remove-image {
+      position: absolute;
+      top: -0.35rem;
+      right: -0.35rem;
+      width: 1.25rem;
+      height: 1.25rem;
+      padding: 0;
+      border: 1px solid var(--oc-border);
+      border-radius: 50%;
+      background: var(--oc-surface-2);
+      color: var(--oc-text);
+      cursor: pointer;
+      line-height: 1;
+    }
+
+    .attach-btn {
+      background: var(--oc-surface-2);
+      color: var(--oc-text);
+      font-size: 1.25rem;
+    }
+
+    .image-status,
+    .image-error {
+      flex: 1 0 100%;
+      margin: 0;
+      font-size: 0.8rem;
+    }
+
+    .image-status {
+      color: var(--oc-text-muted);
+    }
+
+    .image-error {
+      color: var(--oc-error);
     }
 
     textarea {
@@ -132,7 +242,54 @@ const MAX_TEXTAREA_HEIGHT_PX = 200;
 export class Composer {
   protected readonly store = inject(ChatStore);
   protected readonly draft = signal('');
+  protected readonly images = signal<ChatImageAttachment[]>([]);
+  protected readonly isProcessingImages = signal(false);
+  protected readonly imageError = signal<string | null>(null);
+  protected readonly maxImages = MAX_CHAT_IMAGE_COUNT;
   private readonly textareaEl = viewChild.required<ElementRef<HTMLTextAreaElement>>('textareaEl');
+
+  protected async onFilesSelected(event: Event): Promise<void> {
+    const input = event.target as HTMLInputElement;
+    const files = Array.from(input.files ?? []);
+    input.value = '';
+    if (files.length === 0 || this.isProcessingImages() || this.store.isStreaming()) {
+      return;
+    }
+    if (this.images().length + files.length > this.maxImages) {
+      this.imageError.set(`You can attach up to ${this.maxImages} images.`);
+      return;
+    }
+
+    this.isProcessingImages.set(true);
+    this.imageError.set(null);
+    const pending: ChatImageAttachment[] = [];
+    let totalBytes = this.images().reduce(
+      (total, image) => total + imageDataUrlBytes(image.dataUrl),
+      0,
+    );
+    try {
+      for (const file of files) {
+        const image = await fileToChatImage(file);
+        totalBytes += imageDataUrlBytes(image.dataUrl);
+        if (totalBytes > MAX_CHAT_TOTAL_IMAGE_BYTES) {
+          throw new Error('Images must be at most 10 MB in total.');
+        }
+        pending.push(image);
+      }
+      this.images.update((current) => [...current, ...pending]);
+    } catch (error) {
+      this.imageError.set(
+        error instanceof Error ? error.message : 'Could not process the selected images.',
+      );
+    } finally {
+      this.isProcessingImages.set(false);
+    }
+  }
+
+  protected removeImage(index: number): void {
+    this.images.update((current) => current.filter((_, i) => i !== index));
+    this.imageError.set(null);
+  }
 
   protected onInput(event: Event): void {
     const el = event.target as HTMLTextAreaElement;
@@ -167,11 +324,20 @@ export class Composer {
 
   private send(): void {
     const content = this.draft();
-    if (!content.trim() || this.store.isStreaming() || !this.store.selectedModelId()) {
+    if (
+      (!content.trim() && this.images().length === 0) ||
+      this.isProcessingImages() ||
+      this.store.isStreaming() ||
+      !this.store.selectedModelId()
+    ) {
       return;
     }
-    this.store.send(content);
+    if (!this.store.send(content, this.images())) {
+      return;
+    }
     this.draft.set('');
+    this.images.set([]);
+    this.imageError.set(null);
     const el = this.textareaEl().nativeElement;
     el.value = '';
     el.style.height = 'auto';

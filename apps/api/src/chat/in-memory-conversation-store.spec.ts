@@ -50,6 +50,30 @@ describe('InMemoryConversationStore', () => {
     );
   });
 
+  it('persists only image count, uses an image title fallback, and excludes both current messages from history', async () => {
+    const store = new InMemoryConversationStore();
+    const result = await store.startExchange({
+      accountId: 'acct-1',
+      model: 'vision',
+      userContent: '',
+      imageCount: 2,
+    });
+
+    const conversation = store.getConversation(result.conversationId);
+    expect(conversation?.title).toBe('Images');
+    expect(conversation?.messages[0]).toEqual(
+      expect.objectContaining({ imageCount: 2, content: '' }),
+    );
+    expect(JSON.stringify(conversation)).not.toContain('data:image');
+    await expect(
+      store.getHistory({
+        accountId: 'acct-1',
+        conversationId: result.conversationId,
+        excludeMessageIds: [result.userMessageId, result.assistantMessageId],
+      }),
+    ).resolves.toEqual([]);
+  });
+
   it('finalizeAssistantMessage sets content and finish_reason=aborted on abort', async () => {
     const store = new InMemoryConversationStore();
     const { conversationId, assistantMessageId } = await store.startExchange({
@@ -121,7 +145,13 @@ describe('InMemoryConversationStore', () => {
       .getConversation(conversationId)
       ?.messages.find((m) => m.id === assistantMessageId);
     expect(message?.toolCalls).toEqual([
-      { callId: 'call-1', name: 'web_search', status: 'failed', label: 'Searching…', sources: [] },
+      {
+        callId: 'call-1',
+        name: 'web_search',
+        status: 'failed',
+        label: 'Searching…',
+        sources: [],
+      },
     ]);
   });
 
@@ -132,6 +162,8 @@ describe('InMemoryConversationStore', () => {
       model: 'glm-5.3',
       userContent: 'hi',
     });
-    await expect(store.saveToolCalls({ assistantMessageId, chips: [] })).resolves.toBeUndefined();
+    await expect(
+      store.saveToolCalls({ assistantMessageId, chips: [] }),
+    ).resolves.toBeUndefined();
   });
 });

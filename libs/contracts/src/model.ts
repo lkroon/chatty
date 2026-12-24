@@ -16,6 +16,7 @@ export interface Model {
    * the upstream model.
    */
   toolCapable?: boolean;
+  imageCapable?: boolean;
 }
 
 /**

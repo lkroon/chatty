@@ -1,7 +1,8 @@
 import { ModelsController } from './models.controller';
 import type { OpenrouterService } from './openrouter.service';
+import type { Model } from '@contracts/model';
 
-function fakeOpenrouterService(models: { id: string; label: string; family: string }[]): OpenrouterService {
+function fakeOpenrouterService(models: Model[]): OpenrouterService {
   return { getModels: () => models } as unknown as OpenrouterService;
 }
 
@@ -22,18 +23,45 @@ describe('ModelsController', () => {
 
     expect(controller.getModels()).toEqual([
       { id: 'glm-5.3', label: 'glm-5.3', family: 'glm-5.3', toolCapable: true },
-      { id: 'some-other-model', label: 'some-other-model', family: 'x', toolCapable: true },
+      {
+        id: 'some-other-model',
+        label: 'some-other-model',
+        family: 'x',
+        toolCapable: true,
+      },
     ]);
   });
 
   it('stamps toolCapable=false for every model when WEB_SEARCH_ENABLED is unset', () => {
     delete process.env.WEB_SEARCH_ENABLED;
     const controller = new ModelsController(
-      fakeOpenrouterService([{ id: 'glm-5.3', label: 'glm-5.3', family: 'glm-5.3' }]),
+      fakeOpenrouterService([
+        { id: 'glm-5.3', label: 'glm-5.3', family: 'glm-5.3' },
+      ]),
     );
 
     expect(controller.getModels()).toEqual([
-      { id: 'glm-5.3', label: 'glm-5.3', family: 'glm-5.3', toolCapable: false },
+      {
+        id: 'glm-5.3',
+        label: 'glm-5.3',
+        family: 'glm-5.3',
+        toolCapable: false,
+      },
     ]);
+  });
+
+  it('preserves per-model image capability', () => {
+    const controller = new ModelsController(
+      fakeOpenrouterService([
+        {
+          id: 'vision',
+          label: 'vision',
+          family: 'test',
+          imageCapable: true,
+        },
+      ]),
+    );
+
+    expect(controller.getModels()[0].imageCapable).toBe(true);
   });
 });

@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   Body,
   ConflictException,
   Controller,
@@ -14,14 +13,15 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
-import type { ChatEvent, ChatRequest, ChatRunStatus } from '@contracts/chat';
+import type { ChatEvent, ChatRunStatus } from '@contracts/chat';
 import { ChatService } from './chat.service';
 import { formatSseEvent } from './sse.util';
+import {
+  ChatRequestAbortedError,
+  validateChatRequest,
+} from './chat-request-validation';
 
-const MAX_CONTENT_LENGTH = 32_000;
 const CANCELLATION_RETENTION_MS = 10 * 60 * 1000;
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 interface ChatRun {
   abortController: AbortController;
@@ -32,41 +32,6 @@ interface ChatRun {
   acknowledged: boolean;
   completion: Promise<void>;
   markCompleted: () => void;
-}
-
-function validateRequest(
-  body: unknown,
-  isKnownModel: (model: string) => boolean,
-): ChatRequest {
-  if (!body || typeof body !== 'object') {
-    throw new BadRequestException('request body must be an object');
-  }
-  const request = body as Record<string, unknown>;
-  if (typeof request.content !== 'string' || !request.content.trim()) {
-    throw new BadRequestException('content must be a non-empty string');
-  }
-  if (request.content.length > MAX_CONTENT_LENGTH) {
-    throw new BadRequestException(
-      `content must be at most ${MAX_CONTENT_LENGTH} characters`,
-    );
-  }
-  if (typeof request.model !== 'string' || !isKnownModel(request.model)) {
-    throw new BadRequestException('unknown model');
-  }
-  if (
-    request.conversationId !== undefined &&
-    (typeof request.conversationId !== 'string' ||
-      !UUID_PATTERN.test(request.conversationId))
-  ) {
-    throw new BadRequestException('conversationId must be a UUID');
-  }
-  if (
-    request.requestId !== undefined &&
-    (typeof request.requestId !== 'string' || !UUID_PATTERN.test(request.requestId))
-  ) {
-    throw new BadRequestException('requestId must be a UUID');
-  }
-  return request as unknown as ChatRequest;
 }
 
 // POST /api/chat (SSE) — see chat.module.ts. Registered without the /api
@@ -91,9 +56,37 @@ export class ChatController {
     @Res() res: Response,
     @Body() body: unknown,
   ): Promise<void> {
-    const validated = validateRequest(body, (model) =>
-      this.chatService.isKnownModel(model),
-    );
+    const validationAbortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        validationAbortController.abort();
+      }
+    });
+    const validated = await validateChatRequest(
+      body,
+      (model) => this.chatService.isKnownModel(model),
+      (model) => this.chatService.isImageCapable(model),
+      validationAbortController.signal,
+    ).catch((error: unknown) => {
+      if (
+        error instanceof ChatRequestAbortedError ||
+        validationAbortController.signal.aborted ||
+        res.destroyed
+      ) {
+        return null;
+      }
+      throw error;
+    });
+    if (
+      !validated ||
+      validationAbortController.signal.aborted ||
+      res.destroyed
+    ) {
+      if (!res.writableEnded) {
+        res.end();
+      }
+      return;
+    }
     const accountId = this.requireAccountId(req);
     const requestId = validated.requestId ?? randomUUID();
     const key = this.runKey(accountId, requestId);
@@ -173,7 +166,8 @@ export class ChatController {
       );
     } catch {
       terminalStatus = 'error';
-      run.message = 'Something went wrong sending that message. Please try again.';
+      run.message =
+        'Something went wrong sending that message. Please try again.';
       terminalEvent = {
         type: 'error',
         code: 'UPSTREAM',
@@ -183,7 +177,9 @@ export class ChatController {
       if (run.abortController.signal.aborted) {
         terminalEvent = null;
       }
-      run.status = run.abortController.signal.aborted ? 'cancelled' : terminalStatus;
+      run.status = run.abortController.signal.aborted
+        ? 'cancelled'
+        : terminalStatus;
       run.completedAt = Date.now();
       if (run.acknowledged || validated.requestId === undefined) {
         this.runs.delete(key);
@@ -222,7 +218,10 @@ export class ChatController {
 
   @Post('runs/:requestId/acknowledge')
   @HttpCode(204)
-  acknowledgeRun(@Req() req: Request, @Param('requestId') requestId: string): void {
+  acknowledgeRun(
+    @Req() req: Request,
+    @Param('requestId') requestId: string,
+  ): void {
     const accountId = this.requireAccountId(req);
     this.pruneCancellations();
     const key = this.runKey(accountId, requestId);
@@ -238,13 +237,19 @@ export class ChatController {
 
   @Delete('runs/:requestId')
   @HttpCode(204)
-  async cancelRun(@Req() req: Request, @Param('requestId') requestId: string): Promise<void> {
+  async cancelRun(
+    @Req() req: Request,
+    @Param('requestId') requestId: string,
+  ): Promise<void> {
     const accountId = this.requireAccountId(req);
     this.pruneCancellations();
     const key = this.runKey(accountId, requestId);
     const run = this.runs.get(key);
     if (!run) {
-      this.cancellationExpiries.set(key, Date.now() + CANCELLATION_RETENTION_MS);
+      this.cancellationExpiries.set(
+        key,
+        Date.now() + CANCELLATION_RETENTION_MS,
+      );
       return;
     }
     if (run.completedAt === null) {

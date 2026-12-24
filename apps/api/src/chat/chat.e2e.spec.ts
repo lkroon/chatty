@@ -1,9 +1,13 @@
 import * as http from 'node:http';
+import { randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
+import * as sharp from 'sharp';
 import { Test } from '@nestjs/testing';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import type { Request, Response, NextFunction } from 'express';
 import type { ChatEvent, ChatRequest, ChatRunStatus } from '@contracts/chat';
+import type { Model } from '@contracts/model';
+import { CHAT_JSON_BODY_LIMIT } from '@contracts/chat';
 import { ChatModule } from './chat.module';
 import { ChatController } from './chat.controller';
 import { ChatService } from './chat.service';
@@ -120,9 +124,12 @@ async function waitForRun(
 ): Promise<ChatRunStatus> {
   let latest: ChatRunStatus | null = null;
   for (let attempt = 0; attempt < 100; attempt += 1) {
-    const response = await fetch(new URL(`/chat/runs/${requestId}/status`, baseUrl), {
-      method: 'POST',
-    });
+    const response = await fetch(
+      new URL(`/chat/runs/${requestId}/status`, baseUrl),
+      {
+        method: 'POST',
+      },
+    );
     if (response.ok) {
       latest = (await response.json()) as ChatRunStatus;
       if (latest.status === status) {
@@ -131,7 +138,9 @@ async function waitForRun(
     }
     await sleep(20);
   }
-  throw new Error(`chat run did not reach ${status}: ${JSON.stringify(latest)}`);
+  throw new Error(
+    `chat run did not reach ${status}: ${JSON.stringify(latest)}`,
+  );
 }
 
 async function waitForAbortedAssistant(
@@ -150,16 +159,17 @@ async function waitForAbortedAssistant(
   throw new Error('assistant was not finalized as aborted');
 }
 
-async function startChatApp(store: InMemoryConversationStore) {
+async function startChatApp(
+  store: InMemoryConversationStore,
+  models: Model[] = [{ id: 'glm-5.3', label: 'glm-5.3', family: 'test' }],
+) {
   const moduleRef = await Test.createTestingModule({ imports: [ChatModule] })
     .overrideProvider(CONVERSATION_STORE)
     .useValue(store)
     .overrideProvider(USAGE_SERVICE)
     .useClass(InMemoryUsageService)
     .compile();
-  moduleRef.get(OpenrouterService).getModels = () => [
-    { id: 'glm-5.3', label: 'glm-5.3', family: 'test' },
-  ];
+  moduleRef.get(OpenrouterService).getModels = () => models;
   const app = moduleRef.createNestApplication<NestExpressApplication>();
   app.use((req: Request, _res: Response, next: NextFunction) => {
     (req as unknown as { session: { accountId?: string } }).session = {
@@ -282,6 +292,186 @@ describe('POST /chat (real HTTP end to end, fake upstream)', () => {
     }
   }, 15000);
 
+  it('accepts an image-only JSON request above the old 100 KiB parser default', async () => {
+    let capturedBody = '';
+    const fake = await startFakeUpstream((req, res) => {
+      if (req.url === '/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: 'vision',
+                architecture: { input_modalities: ['text', 'image'] },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      req.on('data', (chunk) => (capturedBody += chunk));
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(
+          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`,
+        );
+      });
+    });
+    process.env.OPENROUTER_BASE_URL = fake.baseUrl;
+    process.env.OPENROUTER_API_KEY = 'test-key';
+    process.env.OPENROUTER_MODELS = '';
+
+    const moduleRef = await Test.createTestingModule({ imports: [ChatModule] })
+      .overrideProvider(CONVERSATION_STORE)
+      .useClass(InMemoryConversationStore)
+      .overrideProvider(USAGE_SERVICE)
+      .useClass(InMemoryUsageService)
+      .compile();
+    const app = moduleRef.createNestApplication<NestExpressApplication>();
+    app.useBodyParser('json', { limit: CHAT_JSON_BODY_LIMIT });
+    app.use((req: Request, _res: Response, next: NextFunction) => {
+      (req as unknown as { session: { accountId?: string } }).session = {
+        accountId: 'acct-e2e',
+      };
+      next();
+    });
+    await app.init();
+    await app.listen(0);
+
+    try {
+      const image = await sharp(randomBytes(512 * 512 * 3), {
+        raw: { width: 512, height: 512, channels: 3 },
+      })
+        .png()
+        .toBuffer();
+      expect(image.length).toBeGreaterThan(100 * 1024);
+      const dataUrl = `data:image/png;base64,${image.toString('base64')}`;
+      const address = app.getHttpServer().address() as AddressInfo;
+      const result = await postAndCollectChunks(
+        `http://127.0.0.1:${address.port}`,
+        '/chat',
+        { model: 'vision', content: '', images: [dataUrl] },
+      );
+
+      expect(result.status).toBe(200);
+      expect(JSON.parse(capturedBody).messages.at(-1)).toEqual({
+        role: 'user',
+        content: [
+          {
+            type: 'image_url',
+            image_url: { url: dataUrl, detail: 'auto' },
+          },
+        ],
+      });
+    } finally {
+      await app.close();
+      await fake.close();
+    }
+  }, 15000);
+
+  it('continues an identified image run after disconnect and persists before acknowledgement', async () => {
+    let releaseUpstream: () => void = () => undefined;
+    const upstreamGate = new Promise<void>((resolve) => {
+      releaseUpstream = () => resolve();
+    });
+    let capturedBody = '';
+    const fake = await startFakeUpstream(async (req, res) => {
+      if (req.url === '/models') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            data: [
+              {
+                id: 'vision',
+                architecture: { input_modalities: ['text', 'image'] },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      req.on('data', (chunk) => (capturedBody += chunk));
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'Hel' } }] })}\n\n`,
+      );
+      await upstreamGate;
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: { content: 'lo' } }] })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`,
+      );
+      res.end();
+    });
+    process.env.OPENROUTER_BASE_URL = fake.baseUrl;
+    process.env.OPENROUTER_API_KEY = 'test-key';
+    process.env.OPENROUTER_MODELS = '';
+    const store = new InMemoryConversationStore();
+    const { app, baseUrl } = await startChatApp(store, [
+      { id: 'vision', label: 'vision', family: 'test', imageCapable: true },
+    ]);
+    const requestId = '123e4567-e89b-42d3-a456-426614174003';
+    const image = await sharp({
+      create: {
+        width: 2,
+        height: 2,
+        channels: 3,
+        background: { r: 255, g: 0, b: 0 },
+      },
+    })
+      .png()
+      .toBuffer();
+    const dataUrl = `data:image/png;base64,${image.toString('base64')}`;
+
+    try {
+      await postUntilDelta(
+        baseUrl,
+        { model: 'vision', content: '', images: [dataUrl], requestId },
+        async () => undefined,
+      );
+      releaseUpstream();
+      const status = await waitForRun(baseUrl, requestId, 'done');
+      const conversation = store.getConversation(status.conversationId!);
+      const user = conversation?.messages.find(
+        (message) => message.role === 'user',
+      );
+      const assistant = conversation?.messages.find(
+        (message) => message.role === 'assistant',
+      );
+
+      expect(JSON.parse(capturedBody).messages.at(-1)).toEqual({
+        role: 'user',
+        content: [
+          {
+            type: 'image_url',
+            image_url: { url: dataUrl, detail: 'auto' },
+          },
+        ],
+      });
+      expect(user?.imageCount).toBe(1);
+      expect(assistant?.content).toBe('Hello');
+      expect(assistant?.finishReason).toBeNull();
+
+      const acknowledged = await fetch(
+        new URL(`/chat/runs/${requestId}/acknowledge`, baseUrl),
+        { method: 'POST' },
+      );
+      expect(acknowledged.status).toBe(204);
+      const removed = await fetch(
+        new URL(`/chat/runs/${requestId}/status`, baseUrl),
+        {
+          method: 'POST',
+        },
+      );
+      expect(removed.status).toBe(404);
+    } finally {
+      releaseUpstream();
+      await app.close();
+      await fake.close();
+    }
+  }, 15000);
+
   it('finishes and persists the response after the browser disconnects', async () => {
     let releaseUpstream: () => void = () => undefined;
     const upstreamGate = new Promise<void>((resolve) => {
@@ -322,24 +512,32 @@ describe('POST /chat (real HTTP end to end, fake upstream)', () => {
       releaseUpstream();
       const status = await waitForRun(baseUrl, requestId, 'done');
       const conversation = store.getConversation(status.conversationId!);
-      const assistant = conversation?.messages.find((message) => message.role === 'assistant');
+      const assistant = conversation?.messages.find(
+        (message) => message.role === 'assistant',
+      );
 
       expect(status.conversationId).toEqual(expect.any(String));
       expect(assistant?.content).toBe('Hello');
       expect(assistant?.finishReason).toBeNull();
 
-      const retained = await fetch(new URL(`/chat/runs/${requestId}/status`, baseUrl), {
-        method: 'POST',
-      });
+      const retained = await fetch(
+        new URL(`/chat/runs/${requestId}/status`, baseUrl),
+        {
+          method: 'POST',
+        },
+      );
       expect(retained.status).toBe(200);
       const acknowledged = await fetch(
         new URL(`/chat/runs/${requestId}/acknowledge`, baseUrl),
         { method: 'POST' },
       );
       expect(acknowledged.status).toBe(204);
-      const removed = await fetch(new URL(`/chat/runs/${requestId}/status`, baseUrl), {
-        method: 'POST',
-      });
+      const removed = await fetch(
+        new URL(`/chat/runs/${requestId}/status`, baseUrl),
+        {
+          method: 'POST',
+        },
+      );
       expect(removed.status).toBe(404);
     } finally {
       releaseUpstream();
@@ -391,7 +589,10 @@ describe('POST /chat (real HTTP end to end, fake upstream)', () => {
       if (meta.type !== 'meta') {
         throw new Error('meta event missing');
       }
-      const assistant = await waitForAbortedAssistant(store, meta.conversationId);
+      const assistant = await waitForAbortedAssistant(
+        store,
+        meta.conversationId,
+      );
 
       expect(assistant.content).toBe('partial');
       expect(assistant.finishReason).toBe('aborted');
@@ -431,9 +632,12 @@ describe('POST /chat (real HTTP end to end, fake upstream)', () => {
         content: 'hi',
         requestId,
       });
-      const status = await fetch(new URL(`/chat/runs/${requestId}/status`, baseUrl), {
-        method: 'POST',
-      });
+      const status = await fetch(
+        new URL(`/chat/runs/${requestId}/status`, baseUrl),
+        {
+          method: 'POST',
+        },
+      );
 
       expect(result.status).toBe(200);
       expect(result.chunks.join('')).toBe('');
@@ -485,9 +689,12 @@ describe('POST /chat (real HTTP end to end, fake upstream)', () => {
           );
           const status = (await statusResponse.json()) as ChatRunStatus;
           conversationId = status.conversationId;
-          const response = await fetch(new URL(`/chat/runs/${requestId}`, baseUrl), {
-            method: 'DELETE',
-          });
+          const response = await fetch(
+            new URL(`/chat/runs/${requestId}`, baseUrl),
+            {
+              method: 'DELETE',
+            },
+          );
           expect(response.status).toBe(204);
           const finalized = store
             .getConversation(conversationId!)
@@ -506,6 +713,57 @@ describe('POST /chat (real HTTP end to end, fake upstream)', () => {
     }
   }, 15000);
 
+  it('rejects images for a text-only model before consuming quota or creating an exchange', async () => {
+    const usage = new InMemoryUsageService();
+    const store = new InMemoryConversationStore();
+    const moduleRef = await Test.createTestingModule({ imports: [ChatModule] })
+      .overrideProvider(CONVERSATION_STORE)
+      .useValue(store)
+      .overrideProvider(USAGE_SERVICE)
+      .useValue(usage)
+      .overrideProvider(OpenrouterService)
+      .useValue({
+        getModels: () => [
+          { id: 'text-only', label: 'text-only', family: 'test' },
+        ],
+      })
+      .compile();
+    const app = moduleRef.createNestApplication<NestExpressApplication>();
+    const consumeSpy = jest.spyOn(usage, 'consume');
+    const startExchangeSpy = jest.spyOn(store, 'startExchange');
+    app.use((req: Request, _res: Response, next: NextFunction) => {
+      (req as unknown as { session: { accountId?: string } }).session = {
+        accountId: 'acct-e2e',
+      };
+      next();
+    });
+    await app.init();
+    await app.listen(0);
+    try {
+      const address = app.getHttpServer().address() as AddressInfo;
+      const result = await postAndCollectChunks(
+        `http://127.0.0.1:${address.port}`,
+        '/chat',
+        {
+          model: 'text-only',
+          content: '',
+          images: [
+            'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+          ],
+        },
+      );
+
+      expect(result.status).toBe(400);
+      expect(result.chunks.join('')).toContain(
+        'Images are not supported by text-only',
+      );
+      expect(consumeSpy).not.toHaveBeenCalled();
+      expect(startExchangeSpy).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
   it('rejects an unknown model before consuming quota or creating an exchange', async () => {
     const usage = new InMemoryUsageService();
     const store = new InMemoryConversationStore();
@@ -520,6 +778,8 @@ describe('POST /chat (real HTTP end to end, fake upstream)', () => {
       })
       .compile();
     const app = moduleRef.createNestApplication<NestExpressApplication>();
+    const consumeSpy = jest.spyOn(usage, 'consume');
+    const startExchangeSpy = jest.spyOn(store, 'startExchange');
     app.use((req: Request, _res: Response, next: NextFunction) => {
       (req as unknown as { session: { accountId?: string } }).session = {
         accountId: 'acct-e2e',
@@ -539,7 +799,8 @@ describe('POST /chat (real HTTP end to end, fake upstream)', () => {
         },
       );
       expect(result.status).toBe(400);
-      expect(await usage.consume('acct-e2e')).toEqual({ ok: true });
+      expect(consumeSpy).not.toHaveBeenCalled();
+      expect(startExchangeSpy).not.toHaveBeenCalled();
     } finally {
       await app.close();
     }
@@ -558,6 +819,7 @@ describe('ChatController terminal delivery', () => {
     });
     const service = {
       isKnownModel: () => true,
+      isImageCapable: () => false,
       run: async (
         _accountId: string | undefined,
         _body: ChatRequest,

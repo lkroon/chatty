@@ -8,6 +8,7 @@ interface StoredMessage {
   role: 'user' | 'assistant';
   content: string;
   finishReason: string | null;
+  imageCount?: number;
   cost?: number | null;
   toolCalls?: ToolCallChip[];
 }
@@ -37,27 +38,41 @@ export class InMemoryConversationStore implements ConversationStore {
     conversationId?: string;
     model: string;
     userContent: string;
-  }): Promise<{ conversationId: string; assistantMessageId: string }> {
+    imageCount?: number;
+  }): Promise<{
+    conversationId: string;
+    assistantMessageId: string;
+    userMessageId: string;
+  }> {
     let conversation = input.conversationId
       ? this.conversations.get(input.conversationId)
       : undefined;
+    const imageCount = input.imageCount ?? 0;
 
     if (!conversation) {
       conversation = {
         id: input.conversationId ?? randomUUID(),
         accountId: input.accountId,
-        title: input.userContent.slice(0, TITLE_MAX_LEN),
+        title: input.userContent.trim()
+          ? input.userContent.slice(0, TITLE_MAX_LEN)
+          : imageCount > 0
+            ? imageCount === 1
+              ? 'Image'
+              : 'Images'
+            : '',
         model: input.model,
         messages: [],
       };
       this.conversations.set(conversation.id, conversation);
     }
 
+    const userMessageId = randomUUID();
     conversation.messages.push({
-      id: randomUUID(),
+      id: userMessageId,
       role: 'user',
       content: input.userContent,
       finishReason: null,
+      ...(imageCount > 0 ? { imageCount } : {}),
     });
 
     const assistantMessageId = randomUUID();
@@ -68,21 +83,29 @@ export class InMemoryConversationStore implements ConversationStore {
       finishReason: null,
     });
 
-    return { conversationId: conversation.id, assistantMessageId };
+    return {
+      conversationId: conversation.id,
+      assistantMessageId,
+      userMessageId,
+    };
   }
 
   async getHistory(input: {
     accountId: string;
     conversationId: string;
-    excludeMessageId: string;
+    excludeMessageIds: string[];
   }) {
     const conversation = this.conversations.get(input.conversationId);
     if (!conversation || conversation.accountId !== input.accountId) {
       throw new Error('conversation not found');
     }
     return conversation.messages
-      .filter((message) => message.id !== input.excludeMessageId)
-      .map(({ role, content }) => ({ role, content }));
+      .filter((message) => !input.excludeMessageIds.includes(message.id))
+      .map(({ role, content, imageCount }) => ({
+        role,
+        content,
+        ...(imageCount ? { imageCount } : {}),
+      }));
   }
 
   async finalizeAssistantMessage(input: {
@@ -117,7 +140,9 @@ export class InMemoryConversationStore implements ConversationStore {
       );
       if (message) {
         message.toolCalls = input.chips.map((chip) =>
-          chip.status === 'running' ? { ...chip, status: 'failed' as const } : chip,
+          chip.status === 'running'
+            ? { ...chip, status: 'failed' as const }
+            : chip,
         );
         return;
       }

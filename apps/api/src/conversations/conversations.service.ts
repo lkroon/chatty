@@ -5,7 +5,17 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { and, asc, desc, eq, inArray, lt, ne, or, sql } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  lt,
+  notInArray,
+  or,
+  sql,
+} from 'drizzle-orm';
 import type { ToolCallChip } from '@contracts/chat';
 import type {
   ConversationDetail,
@@ -37,6 +47,7 @@ export interface StartExchangeInput {
   conversationId?: string;
   model: string;
   userContent: string;
+  imageCount?: number;
 }
 
 export interface StartExchangeResult {
@@ -75,6 +86,7 @@ export class ConversationsService implements ConversationStore {
 
   async startExchange(input: StartExchangeInput): Promise<StartExchangeResult> {
     const { accountId, model, userContent } = input;
+    const imageCount = input.imageCount ?? 0;
     const accountIdNum = Number(accountId);
 
     const result = await this.db.transaction(async (tx) => {
@@ -119,7 +131,13 @@ export class ConversationsService implements ConversationStore {
           .insert(conversations)
           .values({
             accountId: accountIdNum,
-            title: userContent.slice(0, TITLE_MAX_LEN),
+            title: userContent.trim()
+              ? userContent.slice(0, TITLE_MAX_LEN)
+              : imageCount > 0
+                ? imageCount === 1
+                  ? 'Image'
+                  : 'Images'
+                : '',
             model,
           })
           .returning({ id: conversations.id });
@@ -133,6 +151,7 @@ export class ConversationsService implements ConversationStore {
           role: 'user',
           content: userContent,
           model,
+          imageCount,
         })
         .returning({ id: messages.id });
 
@@ -252,7 +271,7 @@ export class ConversationsService implements ConversationStore {
   async getHistory(input: {
     accountId: string;
     conversationId: string;
-    excludeMessageId: string;
+    excludeMessageIds: string[];
   }): Promise<ConversationHistoryMessage[]> {
     const [conversation] = await this.db
       .select({ id: conversations.id })
@@ -270,12 +289,18 @@ export class ConversationsService implements ConversationStore {
     }
 
     const rows = await this.db
-      .select({ role: messages.role, content: messages.content })
+      .select({
+        role: messages.role,
+        content: messages.content,
+        imageCount: messages.imageCount,
+      })
       .from(messages)
       .where(
         and(
           eq(messages.conversationId, input.conversationId),
-          ne(messages.id, input.excludeMessageId),
+          input.excludeMessageIds.length > 0
+            ? notInArray(messages.id, input.excludeMessageIds)
+            : undefined,
         ),
       )
       .orderBy(messages.sequence);
@@ -283,6 +308,7 @@ export class ConversationsService implements ConversationStore {
     return rows.map((row) => ({
       role: row.role as 'user' | 'assistant',
       content: row.content ?? '',
+      ...(row.imageCount > 0 ? { imageCount: row.imageCount } : {}),
     }));
   }
 
@@ -368,6 +394,7 @@ export class ConversationsService implements ConversationStore {
         content: messages.content,
         createdAt: messages.createdAt,
         finishReason: messages.finishReason,
+        imageCount: messages.imageCount,
       })
       .from(messages)
       .where(eq(messages.conversationId, conversationId))
@@ -385,6 +412,7 @@ export class ConversationsService implements ConversationStore {
         content: row.content ?? '',
         createdAt: (row.createdAt ?? new Date()).toISOString(),
         finishReason: row.finishReason,
+        ...(row.imageCount > 0 ? { imageCount: row.imageCount } : {}),
         ...(toolCalls ? { toolCalls } : {}),
       };
     });

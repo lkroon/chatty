@@ -1,6 +1,9 @@
 import type { ChatEvent, ChatRequest, ToolCallChip } from '@contracts/chat';
 import { ChatService } from './chat.service';
-import { ConversationStore } from './conversation-store';
+import {
+  ConversationStore,
+  type ConversationHistoryMessage,
+} from './conversation-store';
 import {
   OpenrouterUpstreamError,
   OpenrouterChatCompletionParams,
@@ -27,14 +30,22 @@ class FakeConversationStore implements ConversationStore {
   finalizeCalls: unknown[] = [];
   saveToolCallsCalls: { assistantMessageId: string; chips: ToolCallChip[] }[] =
     [];
-  nextResult = { conversationId: 'conv-1', assistantMessageId: 'msg-1' };
-  history = [{ role: 'user' as const, content: 'previous turn' }];
+  nextResult = {
+    conversationId: 'conv-1',
+    assistantMessageId: 'msg-1',
+    userMessageId: 'user-1',
+  };
+  history: ConversationHistoryMessage[] = [
+    { role: 'user', content: 'previous turn' },
+  ];
+  historyCalls: unknown[] = [];
 
   async startExchange(input: {
     accountId: string;
     conversationId?: string;
     model: string;
     userContent: string;
+    imageCount?: number;
   }) {
     this.startExchangeCalls.push(input);
     return this.nextResult;
@@ -56,7 +67,8 @@ class FakeConversationStore implements ConversationStore {
     this.saveToolCallsCalls.push(input);
   }
 
-  async getHistory() {
+  async getHistory(input: unknown) {
+    this.historyCalls.push(input);
     return this.history;
   }
 }
@@ -275,6 +287,7 @@ describe('ChatService', () => {
     conversationStore.nextResult = {
       conversationId: 'conv-42',
       assistantMessageId: 'msg-42',
+      userMessageId: 'user-42',
     };
     const usageService = new FakeUsageService();
     async function* stream() {
@@ -342,10 +355,112 @@ describe('ChatService', () => {
     expect(upstreamParams?.messages).toEqual([
       { role: 'system', content: expect.stringContaining('helpful assistant') },
       { role: 'user', content: 'previous turn' },
+      { role: 'user', content: 'hello there' },
     ]);
-    expect(upstreamParams?.messages[0].content ?? '').not.toContain(
+    expect(upstreamParams?.messages[0].content).toEqual(
+      expect.stringContaining('helpful assistant'),
+    );
+    expect(String(upstreamParams?.messages[0].content)).not.toContain(
       'search the web',
     );
+  });
+
+  it('sends current images exactly once as text-first content parts and persists only their count', async () => {
+    const conversationStore = new FakeConversationStore();
+    const usageService = new FakeUsageService();
+    let upstreamParams: OpenrouterChatCompletionParams | undefined;
+    async function* stream(params: OpenrouterChatCompletionParams) {
+      upstreamParams = params;
+      yield doneChunk('stop');
+    }
+    const images = ['data:image/png;base64,AAAA', 'data:image/png;base64,BBBB'];
+
+    await new ChatService(
+      conversationStore,
+      usageService,
+      fakeOpenrouterService(stream),
+      new NoopToolRuntime(),
+      fakeTaskLists(),
+    ).run(
+      'acct-1',
+      { model: 'vision', content: 'describe these', images },
+      () => undefined,
+      new AbortController().signal,
+    );
+
+    expect(conversationStore.startExchangeCalls[0]).toEqual(
+      expect.objectContaining({ userContent: 'describe these', imageCount: 2 }),
+    );
+    expect(conversationStore.startExchangeCalls[0]).not.toHaveProperty(
+      'images',
+    );
+    expect(conversationStore.historyCalls).toEqual([
+      {
+        accountId: 'acct-1',
+        conversationId: 'conv-1',
+        excludeMessageIds: ['user-1', 'msg-1'],
+      },
+    ]);
+    expect(upstreamParams?.messages.at(-1)).toEqual({
+      role: 'user',
+      content: [
+        { type: 'text', text: 'describe these' },
+        {
+          type: 'image_url',
+          image_url: { url: images[0], detail: 'auto' },
+        },
+        {
+          type: 'image_url',
+          image_url: { url: images[1], detail: 'auto' },
+        },
+      ],
+    });
+    expect(
+      upstreamParams?.messages.filter((message) =>
+        JSON.stringify(message).includes(images[0]),
+      ).length,
+    ).toBe(1);
+  });
+
+  it('omits empty text parts and leaves historical image-only turns out of provider history', async () => {
+    const conversationStore = new FakeConversationStore();
+    conversationStore.history = [
+      { role: 'user', content: '', imageCount: 1 },
+      { role: 'user', content: 'earlier text', imageCount: 1 },
+    ];
+    let upstreamParams: OpenrouterChatCompletionParams | undefined;
+    async function* stream(params: OpenrouterChatCompletionParams) {
+      upstreamParams = params;
+      yield doneChunk('stop');
+    }
+    const image = 'data:image/png;base64,AAAA';
+
+    await new ChatService(
+      conversationStore,
+      new FakeUsageService(),
+      fakeOpenrouterService(stream),
+      new NoopToolRuntime(),
+      fakeTaskLists(),
+    ).run(
+      'acct-1',
+      { model: 'vision', content: '', images: [image] },
+      () => undefined,
+      new AbortController().signal,
+    );
+
+    expect(upstreamParams?.messages).toEqual([
+      { role: 'system', content: expect.stringContaining('helpful assistant') },
+      { role: 'user', content: 'earlier text' },
+      {
+        role: 'user',
+        content: [
+          {
+            type: 'image_url',
+            image_url: { url: image, detail: 'auto' },
+          },
+        ],
+      },
+    ]);
   });
 
   it('maps a 429 OpenrouterUpstreamError to a RATE_LIMIT ChatEvent and finalizes with whatever streamed so far', async () => {
@@ -1156,7 +1271,7 @@ describe('ChatService', () => {
      * the user already has, and proposes a new one for a category they have
      * been using for years.
      */
-    it('names the account\'s task lists, and asks for nothing when write tools are off', async () => {
+    it("names the account's task lists, and asks for nothing when write tools are off", async () => {
       async function collectSystemPrompt(
         definitions: ToolDefinition[],
         taskLists: TaskListsService,
@@ -1190,14 +1305,20 @@ describe('ChatService', () => {
       // No write tools, no list argument to fill — so nothing is asked of
       // Google on a path that could never use the answer.
       const readOnly = fakeTaskLists(['Work']);
-      const withoutWrites = await collectSystemPrompt(TOOL_DEFINITIONS, readOnly);
+      const withoutWrites = await collectSystemPrompt(
+        TOOL_DEFINITIONS,
+        readOnly,
+      );
       expect(withoutWrites).not.toContain('Work');
       expect(readOnly.titlesForPrompt).not.toHaveBeenCalled();
     });
 
     it('leaves the prompt alone when the account has no lists to name', async () => {
       const toolRuntime = new FakeToolRuntime();
-      toolRuntime.toolDefinitions = [...TOOL_DEFINITIONS, ...PROPOSAL_TOOL_DEFINITIONS];
+      toolRuntime.toolDefinitions = [
+        ...TOOL_DEFINITIONS,
+        ...PROPOSAL_TOOL_DEFINITIONS,
+      ];
       let seen = '';
       async function* stream(
         params: OpenrouterChatCompletionParams,
