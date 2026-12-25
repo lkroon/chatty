@@ -74,10 +74,10 @@ embeddings:
     # Conservative limits for each explicitly approved manual Job. Preflight
     # must justify any override before initiation; interval spaces requests
     # when maxRequests is raised and is not itself a cost cap.
-    maxMessages: 12
-    maxRequests: 1
-    requestIntervalMs: 1000
-    activeDeadlineSeconds: 300
+    maxMessages: 512
+    maxRequests: 10
+    requestIntervalMs: 65000
+    activeDeadlineSeconds: 900
     resources:
       requests:
         cpu: 50m
