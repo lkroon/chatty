@@ -3,6 +3,7 @@ import { Observable } from 'rxjs';
 import type {
   ChatEvent,
   ChatRequest,
+  ChatRunStatus,
   ConversationDetail,
   ConversationPage,
   Model,
@@ -22,7 +23,7 @@ export interface ChatApi {
    * `nextCursor`, absent means first page.
    */
   listConversationPage(cursor?: string): Observable<ConversationPage>;
-  getConversation(id: string): Observable<ConversationDetail>;
+  getConversation(id: string, runId?: string): Observable<ConversationDetail>;
   /**
    * Semantic search over the account's own messages, best matches first.
    * The backend embeds the query and ranks by cosine distance — the query
@@ -33,9 +34,12 @@ export interface ChatApi {
   /**
    * Sends a chat turn and streams back `ChatEvent`s in order: one `meta`,
    * zero or more `delta`, then exactly one of `done`/`error`. Unsubscribing
-   * before completion aborts the underlying request.
+   * detaches requests with a `requestId`; legacy requests retain disconnect-abort.
    */
   sendChat(request: ChatRequest): Observable<ChatEvent>;
+  getChatRun(requestId: string): Observable<ChatRunStatus | null>;
+  cancelChatRun(requestId: string): Observable<void>;
+  acknowledgeChatRun(requestId: string): Observable<void>;
   /**
    * Confirms a stored proposal.
    *

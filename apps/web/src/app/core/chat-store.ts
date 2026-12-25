@@ -2,6 +2,7 @@ import { Injectable, computed, inject, signal } from '@angular/core';
 import { Observable, Subscription } from 'rxjs';
 import type {
   ChatEvent,
+  ChatRunStatus,
   ConversationListItem,
   Message,
   Model,
@@ -25,6 +26,17 @@ import { CHAT_API } from './chat-api';
  */
 const MODEL_STORAGE_KEY = 'chatty-model-choice';
 const LEGACY_MODEL_STORAGE_KEY = 'oc-model';
+const ACTIVE_RUN_STORAGE_KEY = 'chatty-active-chat-run';
+const RUN_POLL_INTERVAL_MS = 1_000;
+const MAX_MISSING_RUN_POLLS = 5;
+
+interface ActiveChatRun {
+  requestId: string;
+  conversationId: string | null;
+  cancelling: boolean;
+  terminal: ChatRunStatus | null;
+  errorMessage: string | null;
+}
 
 /**
  * What a first-time visitor gets, before they have ever picked a model.
@@ -126,8 +138,15 @@ export class ChatStore {
     return this.streamingThinking() ? 'Thinking…' : 'Working…';
   });
 
-  private pendingMessageId: string | null = null;
   private streamSub?: Subscription;
+  private activeRun: ActiveChatRun | null = null;
+  private resumeSub?: Subscription;
+  private resumeTimer: ReturnType<typeof setTimeout> | undefined;
+  private resumeInFlight = false;
+  private runSequence = 0;
+  private missingRunPolls = 0;
+  private cancelInFlight = false;
+  private restoreSub?: Subscription;
 
   /** Debounce timer for the sidebar search (B4). */
   private searchTimer: ReturnType<typeof setTimeout> | undefined;
@@ -135,6 +154,27 @@ export class ChatStore {
   private searchSequence = 0;
 
   constructor() {
+    this.activeRun = readActiveRun();
+    if (this.activeRun) {
+      const run = this.activeRun;
+      const conversationId = run.conversationId;
+      this.activeConversationId.set(conversationId);
+      this.isStreaming.set(true);
+      if (conversationId) {
+        this.restoreSub = this.api.getConversation(conversationId).subscribe({
+          next: (detail) => {
+            if (
+              this.activeRun?.requestId === run.requestId &&
+              this.activeConversationId() === conversationId &&
+              this.isStreaming()
+            ) {
+              this.messages.set(detail.messages);
+            }
+          },
+          error: () => undefined,
+        });
+      }
+    }
     this.loadModels();
     this.loadConversations();
   }
@@ -208,6 +248,8 @@ export class ChatStore {
     if (id === this.activeConversationId() && !this.isStreaming()) {
       return;
     }
+    this.restoreSub?.unsubscribe();
+    this.restoreSub = undefined;
     this.cancelStreaming();
     this.activeConversationId.set(id);
     this.isLoadingConversation.set(true);
@@ -281,6 +323,8 @@ export class ChatStore {
   }
 
   newConversation(): void {
+    this.restoreSub?.unsubscribe();
+    this.restoreSub = undefined;
     this.cancelStreaming();
     this.activeConversationId.set(null);
     this.messages.set([]);
@@ -305,6 +349,17 @@ export class ChatStore {
     if (!trimmed || this.isStreaming() || !this.selectedModelId()) {
       return;
     }
+    this.detachStreaming();
+    const requestId = crypto.randomUUID();
+    this.activeRun = {
+      requestId,
+      conversationId: this.activeConversationId(),
+      cancelling: false,
+      terminal: null,
+      errorMessage: null,
+    };
+    writeActiveRun(this.activeRun);
+    this.missingRunPolls = 0;
     this.error.set(null);
 
     const userMessage: Message = {
@@ -319,43 +374,266 @@ export class ChatStore {
     this.streamingToolCalls.set([]);
     this.streamingThinking.set(false);
     this.isStreaming.set(true);
-    this.pendingMessageId = null;
 
     this.streamSub = this.api
       .sendChat({
         conversationId: this.activeConversationId() ?? undefined,
         model: this.selectedModelId(),
         content: trimmed,
+        requestId,
       })
       .subscribe({
         next: (event) => this.handleEvent(event),
-        error: () => this.failStream(),
+        error: () => this.handleStreamInterruption(),
         complete: () => {
           if (this.isStreaming()) {
-            this.failStream();
+            this.handleStreamInterruption();
           }
         },
       });
   }
 
-  private failStream(): void {
+  detachStreaming(): void {
+    this.stopAsyncWork();
+  }
+
+  resumeStreaming(): void {
+    const run = this.activeRun;
+    if (!run) {
+      return;
+    }
+    if (run.cancelling) {
+      this.cancelStreaming();
+      return;
+    }
+    this.detachStreaming();
+    const sequence = this.runSequence;
+    this.isStreaming.set(true);
+    this.error.set(null);
+    if (run.terminal) {
+      this.resolveRun(run.terminal, sequence);
+      return;
+    }
+    this.pollRun(run.requestId, sequence);
+  }
+
+  private handleStreamInterruption(): void {
+    if (!this.activeRun) {
+      this.failStream();
+      return;
+    }
+    this.resumeStreaming();
+  }
+
+  private pollRun(requestId: string, sequence: number): void {
+    if (!this.isCurrentRun(requestId, sequence) || this.resumeInFlight) {
+      return;
+    }
+    this.resumeInFlight = true;
+    this.resumeSub = this.api.getChatRun(requestId).subscribe({
+      next: (status) => {
+        this.resumeInFlight = false;
+        if (!this.isCurrentRun(requestId, sequence)) {
+          return;
+        }
+        if (!status) {
+          if (this.missingRunPolls < MAX_MISSING_RUN_POLLS) {
+            this.missingRunPolls += 1;
+            this.scheduleResume(requestId);
+          } else {
+            const run = this.activeRun;
+            if (run) {
+              this.activeRun = {
+                ...run,
+                cancelling: true,
+                errorMessage: 'Something went wrong sending that message. Please try again.',
+              };
+              writeActiveRun(this.activeRun);
+            }
+            this.cancelStreaming();
+          }
+          return;
+        }
+        this.missingRunPolls = 0;
+        this.updateActiveConversation(status.conversationId);
+        if (status.status === 'running') {
+          this.scheduleResume(requestId);
+          return;
+        }
+        this.resolveRun(status, sequence);
+      },
+      error: () => {
+        this.resumeInFlight = false;
+        if (this.isCurrentRun(requestId, sequence)) {
+          this.scheduleResume(requestId);
+        }
+      },
+    });
+  }
+
+  private resolveRun(status: ChatRunStatus, sequence: number): void {
+    const requestId = status.requestId;
+    if (this.activeRun?.requestId === requestId) {
+      this.activeRun = { ...this.activeRun, terminal: status };
+      writeActiveRun(this.activeRun);
+    }
+    if (!status.conversationId) {
+      this.acknowledgeAndClear(requestId, () => {
+        this.resetStreaming();
+        if (status.status === 'error') {
+          this.error.set(
+            status.message ?? 'Something went wrong sending that message. Please try again.',
+          );
+        }
+      });
+      return;
+    }
+
+    this.resumeInFlight = true;
+    this.resumeSub = this.api.getConversation(status.conversationId, requestId).subscribe({
+      next: (detail) => {
+        this.resumeInFlight = false;
+        if (!this.isCurrentRun(requestId, sequence)) {
+          return;
+        }
+        this.acknowledgeAndClear(requestId, () => {
+          this.activeConversationId.set(detail.id);
+          this.messages.set(detail.messages);
+          this.resetStreaming();
+          if (status.status === 'error' && status.message) {
+            this.error.set(status.message);
+          }
+          this.loadConversations();
+        });
+      },
+      error: () => {
+        this.resumeInFlight = false;
+        if (this.isCurrentRun(requestId, sequence)) {
+          this.scheduleResume(requestId);
+        }
+      },
+    });
+  }
+
+  private acknowledgeAndClear(requestId: string, complete: () => void): void {
+    if (this.activeRun?.requestId !== requestId) {
+      return;
+    }
+    this.stopAsyncWork();
+    this.resumeInFlight = true;
+    this.resumeSub = this.api.acknowledgeChatRun(requestId).subscribe({
+      next: () => {
+        this.resumeInFlight = false;
+        if (this.activeRun?.requestId !== requestId) {
+          return;
+        }
+        this.clearActiveRun();
+        complete();
+      },
+      error: () => {
+        this.resumeInFlight = false;
+        if (this.activeRun?.requestId === requestId) {
+          this.scheduleResume(requestId);
+        }
+      },
+    });
+  }
+
+  private updateActiveConversation(conversationId: string | null): void {
+    if (!conversationId) {
+      return;
+    }
+    if (this.activeRun) {
+      this.activeRun = { ...this.activeRun, conversationId };
+      writeActiveRun(this.activeRun);
+    }
+    this.activeConversationId.set(conversationId);
+  }
+
+  private scheduleResume(requestId: string): void {
+    if (this.resumeTimer !== undefined) {
+      clearTimeout(this.resumeTimer);
+    }
+    this.resumeTimer = setTimeout(() => {
+      this.resumeTimer = undefined;
+      if (this.activeRun?.requestId === requestId) {
+        this.resumeStreaming();
+      }
+    }, RUN_POLL_INTERVAL_MS);
+  }
+
+  private isCurrentRun(requestId: string, sequence: number): boolean {
+    return this.activeRun?.requestId === requestId && this.runSequence === sequence;
+  }
+
+  private stopAsyncWork(): void {
+    this.runSequence += 1;
+    this.streamSub?.unsubscribe();
+    this.streamSub = undefined;
+    this.resumeSub?.unsubscribe();
+    this.resumeSub = undefined;
+    this.resumeInFlight = false;
+    if (this.resumeTimer !== undefined) {
+      clearTimeout(this.resumeTimer);
+      this.resumeTimer = undefined;
+    }
+  }
+
+  private clearActiveRun(): void {
+    this.restoreSub?.unsubscribe();
+    this.restoreSub = undefined;
+    this.stopAsyncWork();
+    this.cancelInFlight = false;
+    this.activeRun = null;
+    removeActiveRun();
+  }
+
+  private resetStreaming(): void {
     this.isStreaming.set(false);
     this.streamingText.set('');
     this.streamingToolCalls.set([]);
     this.streamingThinking.set(false);
+  }
+
+  private failStream(): void {
+    this.clearActiveRun();
+    this.resetStreaming();
     this.error.set('Something went wrong sending that message. Please try again.');
   }
 
-  /** Aborts the in-flight response, if any, and resets streaming state. */
   cancelStreaming(): void {
-    if (!this.isStreaming()) {
+    const run = this.activeRun;
+    if (!run) {
+      this.resetStreaming();
       return;
     }
-    this.streamSub?.unsubscribe();
-    this.isStreaming.set(false);
-    this.streamingText.set('');
-    this.streamingToolCalls.set([]);
-    this.streamingThinking.set(false);
+    if (this.cancelInFlight) {
+      return;
+    }
+    const requestId = run.requestId;
+    this.detachStreaming();
+    this.activeRun = { ...run, cancelling: true };
+    writeActiveRun(this.activeRun);
+    this.isStreaming.set(true);
+    this.cancelInFlight = true;
+    this.api.cancelChatRun(requestId).subscribe({
+      next: () => {
+        this.cancelInFlight = false;
+        if (this.activeRun?.requestId === requestId) {
+          const errorMessage = this.activeRun.errorMessage;
+          this.clearActiveRun();
+          this.resetStreaming();
+          this.error.set(errorMessage);
+        }
+      },
+      error: () => {
+        this.cancelInFlight = false;
+        if (this.activeRun?.requestId === requestId) {
+          this.error.set('Failed to stop the response on the server. Retrying.');
+          this.scheduleResume(requestId);
+        }
+      },
+    });
   }
 
   isProposalBusy(id: string): boolean {
@@ -424,8 +702,7 @@ export class ChatStore {
     switch (event.type) {
       case 'meta': {
         const isNewConversation = this.activeConversationId() === null;
-        this.activeConversationId.set(event.conversationId);
-        this.pendingMessageId = event.messageId;
+        this.updateActiveConversation(event.conversationId);
         if (isNewConversation) {
           this.loadConversations();
         }
@@ -450,34 +727,84 @@ export class ChatStore {
         });
         break;
       case 'done': {
-        const toolCalls = this.streamingToolCalls();
-        const assistantMessage: Message = {
-          id: this.pendingMessageId ?? `local-${Date.now()}`,
-          role: 'assistant',
-          content: this.streamingText(),
-          createdAt: new Date().toISOString(),
-          finishReason: event.finishReason,
-          ...(toolCalls.length > 0 ? { toolCalls } : {}),
-        };
-        this.messages.update((msgs) => [...msgs, assistantMessage]);
-        this.streamingText.set('');
-        this.streamingToolCalls.set([]);
-        this.streamingThinking.set(false);
-        this.isStreaming.set(false);
-        this.loadConversations();
+        const run = this.activeRun;
+        if (!run) {
+          this.failStream();
+          break;
+        }
+        this.resolveRun(
+          {
+            requestId: run.requestId,
+            status: 'done',
+            conversationId: run.conversationId,
+            message: null,
+          },
+          this.runSequence,
+        );
         break;
       }
-      case 'error':
-        this.isStreaming.set(false);
-        this.streamingText.set('');
-        this.streamingToolCalls.set([]);
-        this.streamingThinking.set(false);
-        this.error.set(event.message);
+      case 'error': {
+        const run = this.activeRun;
+        if (!run) {
+          this.failStream();
+          break;
+        }
+        this.resolveRun(
+          {
+            requestId: run.requestId,
+            status: 'error',
+            conversationId: run.conversationId,
+            message: event.message,
+          },
+          this.runSequence,
+        );
         break;
+      }
       default:
         // Unknown future event type — ignored, not thrown on.
         break;
     }
+  }
+}
+
+function readActiveRun(): ActiveChatRun | null {
+  try {
+    const raw = sessionStorage.getItem(ACTIVE_RUN_STORAGE_KEY);
+    if (!raw) {
+      return null;
+    }
+    const value = JSON.parse(raw) as Partial<ActiveChatRun>;
+    if (
+      typeof value.requestId === 'string' &&
+      (value.conversationId === null || typeof value.conversationId === 'string')
+    ) {
+      return {
+        requestId: value.requestId,
+        conversationId: value.conversationId,
+        cancelling: value.cancelling === true,
+        terminal: value.terminal ?? null,
+        errorMessage: value.errorMessage ?? null,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeActiveRun(run: ActiveChatRun): void {
+  try {
+    sessionStorage.setItem(ACTIVE_RUN_STORAGE_KEY, JSON.stringify(run));
+  } catch {
+    return;
+  }
+}
+
+function removeActiveRun(): void {
+  try {
+    sessionStorage.removeItem(ACTIVE_RUN_STORAGE_KEY);
+  } catch {
+    return;
   }
 }
 

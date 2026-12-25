@@ -3,6 +3,8 @@ import { provideZonelessChangeDetection } from '@angular/core';
 import { Subject, of, throwError } from 'rxjs';
 import type {
   ChatEvent,
+  ChatRequest,
+  ChatRunStatus,
   ConversationDetail,
   ConversationListItem,
   ConversationPage,
@@ -28,6 +30,12 @@ class FakeChatApi implements ChatApi {
     messages: [{ id: 'm1', role: 'user', content: 'hi', createdAt: 'now', finishReason: null }],
   };
   chatEvents$ = new Subject<ChatEvent>();
+  chatRequests: ChatRequest[] = [];
+  runStatus: ChatRunStatus | null = null;
+  cancelledRunIds: string[] = [];
+  acknowledgedRunIds: string[] = [];
+  failCancellation = false;
+  failAcknowledgement = false;
   searchHits: SearchHit[] = [
     {
       conversationId: 'c1',
@@ -57,8 +65,24 @@ class FakeChatApi implements ChatApi {
   deleteConversation() {
     return of(undefined);
   }
-  sendChat() {
+  sendChat(request: ChatRequest) {
+    this.chatRequests.push(request);
     return this.chatEvents$.asObservable();
+  }
+  getChatRun(requestId: string) {
+    return of(this.runStatus ? { ...this.runStatus, requestId } : null);
+  }
+  cancelChatRun(requestId: string) {
+    this.cancelledRunIds.push(requestId);
+    return this.failCancellation
+      ? throwError(() => new Error('cancel failed'))
+      : of(undefined);
+  }
+  acknowledgeChatRun(requestId: string) {
+    this.acknowledgedRunIds.push(requestId);
+    return this.failAcknowledgement
+      ? throwError(() => new Error('acknowledgement failed'))
+      : of(undefined);
   }
   confirmResult: ProposalCard | Error = testProposalCard({
     status: 'executed',
@@ -84,6 +108,7 @@ describe('ChatStore', () => {
     // depends on what ran before it.
     localStorage.removeItem('chatty-model-choice');
     localStorage.removeItem('oc-model');
+    sessionStorage.removeItem('chatty-active-chat-run');
     api = new FakeChatApi();
     TestBed.configureTestingModule({
       providers: [
@@ -93,6 +118,11 @@ describe('ChatStore', () => {
       ],
     });
     store = TestBed.inject(ChatStore);
+  });
+
+  afterEach(() => {
+    store.detachStreaming();
+    sessionStorage.removeItem('chatty-active-chat-run');
   });
 
   it('loads models and conversations on construction', () => {
@@ -446,6 +476,13 @@ describe('ChatStore', () => {
     expect(store.streamingText()).toBe('Hello!');
     expect(store.isStreaming()).toBeTrue();
 
+    api.detail = {
+      id: 'c1',
+      title: 'First',
+      messages: [
+        { id: 'm2', role: 'assistant', content: 'Hello!', createdAt: 'now', finishReason: null },
+      ],
+    };
     api.chatEvents$.next({ type: 'done', finishReason: 'stop' });
     expect(store.isStreaming()).toBeFalse();
     expect(store.streamingText()).toBe('');
@@ -463,11 +500,184 @@ describe('ChatStore', () => {
   });
 
   it('recovers when a stream completes without a done or error event', () => {
+    jasmine.clock().install();
+    try {
+      store.send('hello');
+      const requestId = api.chatRequests[0].requestId!;
+      api.chatEvents$.next({ type: 'delta', text: 'partial' });
+      api.chatEvents$.complete();
+      expect(store.isStreaming()).toBeTrue();
+      jasmine.clock().tick(5000);
+      expect(store.isStreaming()).toBeFalse();
+      expect(store.error()).toContain('Something went wrong');
+      expect(api.cancelledRunIds).toEqual([requestId]);
+    } finally {
+      jasmine.clock().uninstall();
+    }
+  });
+
+  it('retries missing status while the original POST is still registering', () => {
+    jasmine.clock().install();
+    try {
+      store.send('hello');
+      const requestId = api.chatRequests[0].requestId!;
+      api.chatEvents$.complete();
+      jasmine.clock().tick(1000);
+
+      api.runStatus = { requestId, status: 'running', conversationId: 'c1', message: null };
+      jasmine.clock().tick(1000);
+      api.detail = {
+        id: 'c1',
+        title: 'First',
+        messages: [
+          { id: 'm2', role: 'assistant', content: 'finished', createdAt: 'now', finishReason: null },
+        ],
+      };
+      api.runStatus = { requestId, status: 'done', conversationId: 'c1', message: null };
+      jasmine.clock().tick(1000);
+
+      expect(api.chatRequests.length).toBe(1);
+      expect(store.messages()).toEqual(api.detail.messages);
+      expect(store.isStreaming()).toBeFalse();
+    } finally {
+      jasmine.clock().uninstall();
+    }
+  });
+
+  it('recovers a disconnected run from its final transcript without sending again', () => {
+    api.runStatus = {
+      requestId: '',
+      status: 'running',
+      conversationId: 'c1',
+      message: null,
+    };
     store.send('hello');
+    const requestId = api.chatRequests[0].requestId!;
+    api.chatEvents$.next({ type: 'meta', conversationId: 'c1', messageId: 'm2' });
     api.chatEvents$.next({ type: 'delta', text: 'partial' });
     api.chatEvents$.complete();
+
+    expect(store.isStreaming()).toBeTrue();
+    expect(store.error()).toBeNull();
+    expect(sessionStorage.getItem('chatty-active-chat-run')).toContain(requestId);
+
+    api.detail = {
+      id: 'c1',
+      title: 'First',
+      messages: [
+        { id: 'm1', role: 'user', content: 'hello', createdAt: 'now', finishReason: null },
+        { id: 'm2', role: 'assistant', content: 'complete answer', createdAt: 'now', finishReason: null },
+      ],
+    };
+    api.runStatus = { requestId, status: 'done', conversationId: 'c1', message: null };
+    store.resumeStreaming();
+
+    expect(api.chatRequests.length).toBe(1);
+    expect(store.messages()).toEqual(api.detail.messages);
+    expect(store.messages().filter((message) => message.role === 'assistant').length).toBe(1);
     expect(store.isStreaming()).toBeFalse();
-    expect(store.error()).toContain('Something went wrong');
+    expect(sessionStorage.getItem('chatty-active-chat-run')).toBeNull();
+    expect(api.acknowledgedRunIds).toEqual([requestId]);
+  });
+
+  it('retains terminal recovery state until acknowledgement succeeds', () => {
+    api.runStatus = { requestId: '', status: 'running', conversationId: 'c1', message: null };
+    store.send('hello');
+    const requestId = api.chatRequests[0].requestId!;
+    api.chatEvents$.next({ type: 'meta', conversationId: 'c1', messageId: 'm2' });
+    api.chatEvents$.complete();
+    api.detail = {
+      id: 'c1',
+      title: 'First',
+      messages: [
+        { id: 'm2', role: 'assistant', content: 'finished', createdAt: 'now', finishReason: null },
+      ],
+    };
+    api.runStatus = { requestId, status: 'done', conversationId: 'c1', message: null };
+    api.failAcknowledgement = true;
+    store.resumeStreaming();
+
+    expect(store.isStreaming()).toBeTrue();
+    expect(sessionStorage.getItem('chatty-active-chat-run')).toContain(requestId);
+
+    api.failAcknowledgement = false;
+    store.resumeStreaming();
+    expect(store.messages()).toEqual(api.detail.messages);
+    expect(store.isStreaming()).toBeFalse();
+    expect(sessionStorage.getItem('chatty-active-chat-run')).toBeNull();
+  });
+
+  it('cancels the server run only when Stop is explicit', () => {
+    store.send('hello');
+    const requestId = api.chatRequests[0].requestId!;
+    store.detachStreaming();
+    expect(api.cancelledRunIds).toEqual([]);
+    expect(store.isStreaming()).toBeTrue();
+
+    store.cancelStreaming();
+    expect(api.cancelledRunIds).toEqual([requestId]);
+    expect(store.isStreaming()).toBeFalse();
+    expect(sessionStorage.getItem('chatty-active-chat-run')).toBeNull();
+  });
+
+  it('persists and retries Stop until the server acknowledges it', () => {
+    store.send('hello');
+    const requestId = api.chatRequests[0].requestId!;
+    api.failCancellation = true;
+    store.cancelStreaming();
+
+    expect(store.isStreaming()).toBeTrue();
+    expect(sessionStorage.getItem('chatty-active-chat-run')).toContain(requestId);
+    expect(store.error()).toContain('Retrying');
+
+    api.failCancellation = false;
+    store.resumeStreaming();
+    expect(api.cancelledRunIds).toEqual([requestId, requestId]);
+    expect(store.isStreaming()).toBeFalse();
+    expect(sessionStorage.getItem('chatty-active-chat-run')).toBeNull();
+    expect(store.error()).toBeNull();
+  });
+
+  it('restores visible progress and resolves a persisted run after a reload', () => {
+    const requestId = '123e4567-e89b-42d3-a456-426614174000';
+    sessionStorage.setItem(
+      'chatty-active-chat-run',
+      JSON.stringify({ requestId, conversationId: 'c1', cancelling: false }),
+    );
+    TestBed.resetTestingModule();
+    api = new FakeChatApi();
+    api.runStatus = { requestId, status: 'running', conversationId: 'c1', message: null };
+    api.detail = {
+      id: 'c1',
+      title: 'First',
+      messages: [
+        { id: 'm1', role: 'user', content: 'earlier', createdAt: 'now', finishReason: null },
+      ],
+    };
+    TestBed.configureTestingModule({
+      providers: [
+        provideZonelessChangeDetection(),
+        ChatStore,
+        { provide: CHAT_API, useValue: api },
+      ],
+    });
+    store = TestBed.inject(ChatStore);
+
+    expect(store.isStreaming()).toBeTrue();
+    expect(store.activeConversationId()).toBe('c1');
+    expect(store.messages()).toEqual(api.detail.messages);
+
+    api.detail = {
+      id: 'c1',
+      title: 'First',
+      messages: [
+        { id: 'm2', role: 'assistant', content: 'finished', createdAt: 'now', finishReason: null },
+      ],
+    };
+    api.runStatus = { requestId, status: 'done', conversationId: 'c1', message: null };
+    store.resumeStreaming();
+    expect(store.messages()).toEqual(api.detail.messages);
+    expect(store.isStreaming()).toBeFalse();
   });
 
   it('two tool events with the same callId produce one chip, not two, and it survives into the finalized message', () => {
@@ -498,6 +708,20 @@ describe('ChatStore', () => {
     expect(store.streamingToolCalls()[0].status).toBe('done');
 
     api.chatEvents$.next({ type: 'delta', text: 'answer' });
+    api.detail = {
+      id: 'c1',
+      title: 'First',
+      messages: [
+        {
+          id: 'm2',
+          role: 'assistant',
+          content: 'answer',
+          createdAt: 'now',
+          finishReason: null,
+          toolCalls: [store.streamingToolCalls()[0]],
+        },
+      ],
+    };
     api.chatEvents$.next({ type: 'done', finishReason: 'stop' });
 
     const finalized = store.messages().at(-1);
@@ -601,6 +825,13 @@ describe('ChatStore', () => {
     store.send('hello');
     api.chatEvents$.next({ type: 'meta', conversationId: 'c1', messageId: 'm2' });
     api.chatEvents$.next({ type: 'delta', text: 'Hi' });
+    api.detail = {
+      id: 'c1',
+      title: 'First',
+      messages: [
+        { id: 'm2', role: 'assistant', content: 'Hi', createdAt: 'now', finishReason: null },
+      ],
+    };
     api.chatEvents$.next({ type: 'done', finishReason: 'stop' });
     expect(store.messages().at(-1)?.toolCalls).toBeUndefined();
   });

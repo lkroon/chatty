@@ -131,7 +131,11 @@ class FakeToolRuntime implements ToolRuntime {
   }
 }
 
-const body: ChatRequest = { model: 'glm-5.3', content: 'hello there' };
+const body: ChatRequest = {
+  model: 'glm-5.3',
+  content: 'hello there',
+  requestId: '123e4567-e89b-42d3-a456-426614174000',
+};
 
 function doneChunk(
   finishReason: string,
